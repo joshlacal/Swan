@@ -312,6 +312,7 @@ private func handleSwanXRPCPipethrough(
     // The single drain in the failure path below keeps a refusal from stalling
     // the channel, exactly as the actor-preferences routes do.
     var consumedBody = method != "POST"
+    var isOAuthDPoP = false
     do {
         // 1. The request target must be a well-formed NSID before anything
         //    else looks at it.
@@ -356,13 +357,15 @@ private func handleSwanXRPCPipethrough(
         // 3. Authentication, before the body is buffered, before a concurrency
         //    slot is taken, and before any outbound work, so an anonymous
         //    caller can never make Swan open a socket.
-        let principal = try await authorizedPipethroughSubject(
+        let authorized = try await authorizedPipethroughSubject(
             request,
             method: method,
             path: "/xrpc/\(nsid)",
             authorizer: capability.authorizer,
             now: now
         )
+        let principal = authorized.principal
+        isOAuthDPoP = authorized.isOAuth
         let subject = principal.subject
 
         // 3b. `assertRpc({lxm, aud})` — `pipethrough.ts:66-68`. This is the
@@ -489,7 +492,11 @@ private func handleSwanXRPCPipethrough(
             )
             throw SwanXRPCPipethroughFailure.badGateway
         }
-        return try pipethroughResponse(response)
+        let result = try pipethroughResponse(response)
+        guard isOAuthDPoP, result.status != .unauthorized else { return result }
+        return await SwanDPoPHeaders.attachNonceIfMissing(result) {
+            await capability.authorizer.issuePipethroughNonce(now: now)
+        }
     } catch {
         if !consumedBody {
             try? await drainRejectedRequestBody(
@@ -499,11 +506,15 @@ private func handleSwanXRPCPipethrough(
                 termination: context.jsonWriteBodyTermination
             )
         }
-        return await pipethroughFailureResponse(
+        let result = await pipethroughFailureResponse(
             for: error,
             authorizer: capability.authorizer,
             now: now
         )
+        guard isOAuthDPoP, result.status != .unauthorized else { return result }
+        return await SwanDPoPHeaders.attachNonceIfMissing(result) {
+            await capability.authorizer.issuePipethroughNonce(now: now)
+        }
     }
 }
 
@@ -545,7 +556,7 @@ private func authorizedPipethroughSubject(
     path: String,
     authorizer: any SwanXRPCPipethroughResourceAuthorizing,
     now: Date
-) async throws -> AuthorizedPrincipal {
+) async throws -> (principal: AuthorizedPrincipal, isOAuth: Bool) {
     let authorization: AuthorizationContext
     do {
         authorization = try await authorizer.authorizePipethrough(
@@ -581,20 +592,23 @@ private func authorizedPipethroughSubject(
     // they may reach.
     let subject: String
     let permissions: SwanScopePermissions
+    let isOAuth: Bool
     switch authorization {
     case let .accountOAuth(oauthSubject, oauthPermissions):
         subject = oauthSubject
         permissions = oauthPermissions
+        isOAuth = true
     case let .accountLegacySession(legacySubject, legacyPermissions):
         subject = legacySubject
         permissions = legacyPermissions
+        isOAuth = false
     default:
         throw SwanXRPCPipethroughFailure.unauthorized
     }
     guard permissions.hasBaseATProtocolScope else {
         throw SwanXRPCPipethroughFailure.unauthorized
     }
-    return AuthorizedPrincipal(subject: subject, permissions: permissions)
+    return (AuthorizedPrincipal(subject: subject, permissions: permissions), isOAuth)
 }
 
 /// The `aud` an `rpc:` grant is matched against, per the `scopeAud`/`tokenAud`

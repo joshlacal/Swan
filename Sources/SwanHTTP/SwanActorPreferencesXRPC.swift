@@ -177,28 +177,38 @@ private func handleGetActorPreferences(
 ) async -> Response {
     let path = "/xrpc/\(AppBskyActorGetPreferences.typeIdentifier)"
     let now = Date()
+    var isOAuthDPoP = false
     do {
         guard request.uri.query?.isEmpty ?? true else {
             throw ActorPreferencesXRPCFailure.invalidRequest
         }
-        let subject = try await authorizedActorPreferencesSubject(
+        let authorized = try await authorizedActorPreferencesSubject(
             request,
             method: "GET",
             path: path,
             authorizer: authorizer,
             now: now
         )
-        let stored = try await store.actorPreferences(did: subject)
+        isOAuthDPoP = authorized.isOAuth
+        let stored = try await store.actorPreferences(did: authorized.subject)
         // An account that has never written preferences is not broken: it
         // must resolve to an empty array with 200, never 404.
         let body = stored ?? Data(#"{"preferences":[]}"#.utf8)
-        return actorPreferencesJSON(.ok, body)
+        let result = actorPreferencesJSON(.ok, body)
+        guard isOAuthDPoP else { return result }
+        return await SwanDPoPHeaders.attachNonceIfMissing(result) {
+            await authorizer.issueActorPreferencesNonce(now: now)
+        }
     } catch {
-        return await actorPreferencesFailureResponse(
+        let result = await actorPreferencesFailureResponse(
             for: error,
             authorizer: authorizer,
             now: now
         )
+        guard isOAuthDPoP, result.status != .unauthorized else { return result }
+        return await SwanDPoPHeaders.attachNonceIfMissing(result) {
+            await authorizer.issueActorPreferencesNonce(now: now)
+        }
     }
 }
 
@@ -211,6 +221,7 @@ private func handlePutActorPreferences(
 ) async -> Response {
     let path = "/xrpc/\(AppBskyActorPutPreferences.typeIdentifier)"
     let now = Date()
+    var isOAuthDPoP = false
     do {
         guard request.uri.query?.isEmpty ?? true else {
             try await drainRejectedRequestBody(
@@ -229,24 +240,33 @@ private func handlePutActorPreferences(
             context: context,
             requestBodyAdmission: requestBodyAdmission
         )
-        let subject = try await authorizedActorPreferencesSubject(
+        let authorized = try await authorizedActorPreferencesSubject(
             request,
             method: "POST",
             path: path,
             authorizer: authorizer,
             now: now
         )
+        isOAuthDPoP = authorized.isOAuth
         // Always write under the authenticated subject. The request body
         // has no DID field at all in this lexicon, so there is nothing to
         // accidentally trust from the caller here.
-        try await store.setActorPreferences(did: subject, json: json)
-        return actorPreferencesSuccess()
+        try await store.setActorPreferences(did: authorized.subject, json: json)
+        let result = actorPreferencesSuccess()
+        guard isOAuthDPoP else { return result }
+        return await SwanDPoPHeaders.attachNonceIfMissing(result) {
+            await authorizer.issueActorPreferencesNonce(now: now)
+        }
     } catch {
-        return await actorPreferencesFailureResponse(
+        let result = await actorPreferencesFailureResponse(
             for: error,
             authorizer: authorizer,
             now: now
         )
+        guard isOAuthDPoP, result.status != .unauthorized else { return result }
+        return await SwanDPoPHeaders.attachNonceIfMissing(result) {
+            await authorizer.issueActorPreferencesNonce(now: now)
+        }
     }
 }
 
@@ -256,7 +276,7 @@ private func authorizedActorPreferencesSubject(
     path: String,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
     now: Date
-) async throws -> String {
+) async throws -> (subject: String, isOAuth: Bool) {
     let authorization: AuthorizationContext
     do {
         authorization = try await authorizer.authorizeActorPreferences(
@@ -293,20 +313,23 @@ private func authorizedActorPreferencesSubject(
     // reusing the pipethrough's. Base scope only until then.
     let subject: String
     let permissions: SwanScopePermissions
+    let isOAuth: Bool
     switch authorization {
     case let .accountOAuth(oauthSubject, oauthPermissions):
         subject = oauthSubject
         permissions = oauthPermissions
+        isOAuth = true
     case let .accountLegacySession(legacySubject, legacyPermissions):
         subject = legacySubject
         permissions = legacyPermissions
+        isOAuth = false
     default:
         throw ActorPreferencesXRPCFailure.unauthorized
     }
     guard permissions.hasBaseATProtocolScope else {
         throw ActorPreferencesXRPCFailure.unauthorized
     }
-    return subject
+    return (subject, isOAuth)
 }
 
 /// Collects the PUT body under the shared admission policy and validates

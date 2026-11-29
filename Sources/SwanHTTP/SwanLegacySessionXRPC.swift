@@ -516,19 +516,23 @@ private struct Handlers: Sendable {
     // MARK: getSession
 
     func getSession(_ request: Request, context: SwanHTTPRequestContext) async -> Response {
+        var isOAuthDPoP = false
         do {
             let authorization = try await authorizeAccount(
                 request, fixedPath: "/xrpc/\(ComAtprotoServerGetSession.typeIdentifier)"
             )
             let did: String
             switch authorization {
-            case let .accountOAuth(subject, _), let .accountLegacySession(subject, _):
+            case let .accountOAuth(subject, _):
+                did = subject
+                isOAuthDPoP = true
+            case let .accountLegacySession(subject, _):
                 did = subject
             default:
                 throw SwanLegacySessionXRPCFailure.expiredToken
             }
             let handle = try await directory.canonicalHandle(did: did)
-            return try json(
+            let result = try json(
                 .ok,
                 ComAtprotoServerGetSession.Output(
                     handle: try Handle(handleString: handle ?? ""),
@@ -544,8 +548,18 @@ private struct Handlers: Sendable {
                     status: nil
                 )
             )
+            guard isOAuthDPoP, let resourceAuthorizer else { return result }
+            return SwanDPoPHeaders.attachNonceIfMissing(result) {
+                resourceAuthorizer.issueNonce()
+            }
         } catch {
-            return response(for: error)
+            let result = response(for: error)
+            guard isOAuthDPoP, result.status != .unauthorized, let resourceAuthorizer else {
+                return result
+            }
+            return SwanDPoPHeaders.attachNonceIfMissing(result) {
+                resourceAuthorizer.issueNonce()
+            }
         }
     }
 
@@ -569,8 +583,9 @@ private struct Handlers: Sendable {
     /// Mints an account-key service token only after OAuth or legacy
     /// authorization admits the exact downstream `(lxm, aud)` target.
     func getServiceAuth(_ request: Request, context: SwanHTTPRequestContext) async -> Response {
+        let now = Date()
+        var isOAuthDPoP = false
         do {
-            let now = Date()
             guard let issuer = serviceAuthIssuer else {
                 throw SwanLegacySessionXRPCFailure.unavailable
             }
@@ -588,8 +603,11 @@ private struct Handlers: Sendable {
             let did: String
             let permissions: SwanScopePermissions
             switch authorization {
-            case let .accountOAuth(subject, scopePermissions),
-                 let .accountLegacySession(subject, scopePermissions):
+            case let .accountOAuth(subject, scopePermissions):
+                did = subject
+                permissions = scopePermissions
+                isOAuthDPoP = true
+            case let .accountLegacySession(subject, scopePermissions):
                 did = subject
                 permissions = scopePermissions
             default:
@@ -616,9 +634,19 @@ private struct Handlers: Sendable {
             } catch {
                 throw SwanLegacySessionXRPCFailure.unavailable
             }
-            return try json(.ok, ComAtprotoServerGetServiceAuth.Output(token: token))
+            let result = try json(.ok, ComAtprotoServerGetServiceAuth.Output(token: token))
+            guard isOAuthDPoP, let resourceAuthorizer else { return result }
+            return SwanDPoPHeaders.attachNonceIfMissing(result) {
+                resourceAuthorizer.issueNonce(now: now)
+            }
         } catch {
-            return response(for: error)
+            let result = response(for: error)
+            guard isOAuthDPoP, result.status != .unauthorized, let resourceAuthorizer else {
+                return result
+            }
+            return SwanDPoPHeaders.attachNonceIfMissing(result) {
+                resourceAuthorizer.issueNonce(now: now)
+            }
         }
     }
 

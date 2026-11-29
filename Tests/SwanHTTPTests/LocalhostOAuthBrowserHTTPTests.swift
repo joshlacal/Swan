@@ -604,6 +604,8 @@ final class LocalhostOAuthBrowserHTTPTests: XCTestCase, @unchecked Sendable {
                 var requestURI: String?
                 try await client.execute(uri: "/oauth/par", method: .post, headers: tokenHeaders(dpop: parProof), body: ByteBuffer(string: parForm)) { response in
                     XCTAssertEqual(response.status, .created)
+                    let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+                    XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
                     requestURI = (try XCTUnwrap(JSONSerialization.jsonObject(with: Data(buffer: response.body)) as? [String: Any]))["request_uri"] as? String
                 }
                 let authorize = "/oauth/authorize?client_id=\(formEncode(scopedClientID.absoluteString))&request_uri=\(formEncode(try XCTUnwrap(requestURI)))"
@@ -652,6 +654,8 @@ final class LocalhostOAuthBrowserHTTPTests: XCTestCase, @unchecked Sendable {
                 var refresh: String?
                 try await client.execute(uri: "/oauth/token", method: .post, headers: tokenHeaders(dpop: codeProof), body: ByteBuffer(string: codeForm)) { response in
                     XCTAssertEqual(response.status, .ok)
+                    let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+                    XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
                     let tokens = try self.tokenResponse(from: response.body)
                     XCTAssertEqual(tokens["scope"], scope)
                     refresh = tokens["refresh_token"]
@@ -662,6 +666,8 @@ final class LocalhostOAuthBrowserHTTPTests: XCTestCase, @unchecked Sendable {
                 var rotatedRefresh: String?
                 try await client.execute(uri: "/oauth/token", method: .post, headers: tokenHeaders(dpop: refreshProof), body: ByteBuffer(string: refreshForm)) { response in
                     XCTAssertEqual(response.status, .ok)
+                    let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+                    XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
                     let tokens = try self.tokenResponse(from: response.body)
                     XCTAssertEqual(tokens["scope"], scope)
                     rotatedRefresh = tokens["refresh_token"]
@@ -725,6 +731,8 @@ final class LocalhostOAuthBrowserHTTPTests: XCTestCase, @unchecked Sendable {
                 ) { response in
                     XCTAssertEqual(response.status, .ok)
                     XCTAssertEqual(response.headers[.cacheControl], "no-store")
+                    let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+                    XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
                 }
             }
             await XCTAssertThrowsAsync(

@@ -75,12 +75,16 @@ func registerLocalhostPAREndpoint(
     requestBodyAdmission: SwanRequestBodyAdmissionConfiguration
 ) {
     router.post("/oauth/par") { request, context async -> Response in
-        await handleLocalhostPAR(
+        SwanDPoPHeaders.decorateAuthorizationServerResponse(
+            await handleLocalhostPAR(
+                request: request,
+                context: context,
+                issuer: issuer,
+                runtime: runtime,
+                requestBodyAdmission: requestBodyAdmission
+            ),
             request: request,
-            context: context,
-            issuer: issuer,
-            runtime: runtime,
-            requestBodyAdmission: requestBodyAdmission
+            runtime: runtime
         )
     }
 }

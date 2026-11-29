@@ -176,21 +176,29 @@ func registerLocalhostOAuthEndpoints(
         )
     }
     router.post("/oauth/token") { request, context async -> Response in
-        await exchangeLocalhostToken(
+        SwanDPoPHeaders.decorateAuthorizationServerResponse(
+            await exchangeLocalhostToken(
+                request: request,
+                context: context,
+                configuration: configuration,
+                runtime: runtime,
+                requestBodyAdmission: requestBodyAdmission
+            ),
             request: request,
-            context: context,
-            configuration: configuration,
-            runtime: runtime,
-            requestBodyAdmission: requestBodyAdmission
+            runtime: runtime
         )
     }
     router.post("/oauth/revoke") { request, context async -> Response in
-        await revokeLocalhostToken(
+        SwanDPoPHeaders.decorateAuthorizationServerResponse(
+            await revokeLocalhostToken(
+                request: request,
+                context: context,
+                configuration: configuration,
+                runtime: runtime,
+                requestBodyAdmission: requestBodyAdmission
+            ),
             request: request,
-            context: context,
-            configuration: configuration,
-            runtime: runtime,
-            requestBodyAdmission: requestBodyAdmission
+            runtime: runtime
         )
     }
 }
