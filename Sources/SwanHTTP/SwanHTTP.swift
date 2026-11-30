@@ -872,6 +872,13 @@ public struct SwanHTTPServer: Sendable {
         // (`Router.swift:70`), which is the exact path a preflight takes when
         // a path matches but the method has no responder.
         router.add(middleware: SwanCORSMiddleware<SwanHTTPRequestContext>())
+        if accountResourceAuthorizer != nil {
+            router.add(
+                middleware: SwanResourceDPoPNonceMiddleware<SwanHTTPRequestContext>(
+                    nonceService: oauthRuntime.dpopNonceService
+                )
+            )
+        }
         let requestBodyAdmission = SwanRequestBodyAdmissionConfiguration(
             admission: jsonWriteAdmission,
             policy: jsonWriteBodyPolicy

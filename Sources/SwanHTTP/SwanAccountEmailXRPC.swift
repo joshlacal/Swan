@@ -515,6 +515,7 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
     ) async -> Response {
         let path = "/xrpc/\(ComAtprotoServerRequestEmailConfirmation.endpointDescriptor.nsid)"
         let now = Date()
+        var authorizedOAuth = false
         do {
             // Validate before DPoP authorization so a malformed request cannot
             // consume the proof's durable replay reservation.
@@ -531,6 +532,7 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
                 path: path,
                 now: now
             )
+            authorizedOAuth = true
             try await admit(
                 operation: .requestEmailConfirmation,
                 did: subject,
@@ -543,9 +545,15 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
                 did: subject,
                 now: now
             )
-            return accountEmailSuccess()
+            return await SwanDPoPHeaders.attachNonceIfMissing(accountEmailSuccess()) {
+                await authorizer.issueAccountEmailNonce(now: now)
+            }
         } catch {
-            return await response(for: error, now: now)
+            let result = await response(for: error, now: now)
+            guard authorizedOAuth, result.status != .unauthorized else { return result }
+            return await SwanDPoPHeaders.attachNonceIfMissing(result) {
+                await authorizer.issueAccountEmailNonce(now: now)
+            }
         }
     }
 
@@ -555,6 +563,7 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
     ) async -> Response {
         let path = "/xrpc/\(ComAtprotoServerConfirmEmail.endpointDescriptor.nsid)"
         let now = Date()
+        var authorizedOAuth = false
         do {
             try await requireNoQuery(
                 request, context: context,
@@ -581,6 +590,7 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
                 path: path,
                 now: now
             )
+            authorizedOAuth = true
             try await admit(
                 operation: .confirmEmail,
                 did: subject,
@@ -596,7 +606,9 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
                 now: now
             ) {
             case .confirmed:
-                return accountEmailSuccess()
+                return await SwanDPoPHeaders.attachNonceIfMissing(accountEmailSuccess()) {
+                    await authorizer.issueAccountEmailNonce(now: now)
+                }
             case .accountNotFound:
                 throw AccountEmailXRPCFailure.accountNotFound
             case .invalidEmail:
@@ -607,7 +619,11 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
                 throw AccountEmailXRPCFailure.invalidToken
             }
         } catch {
-            return await response(for: error, now: now)
+            let result = await response(for: error, now: now)
+            guard authorizedOAuth, result.status != .unauthorized else { return result }
+            return await SwanDPoPHeaders.attachNonceIfMissing(result) {
+                await authorizer.issueAccountEmailNonce(now: now)
+            }
         }
     }
 

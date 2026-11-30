@@ -292,6 +292,9 @@ final class RemoteOAuthAuthorizationServerHTTPTests: XCTestCase, @unchecked Send
           body: ByteBuffer(string: parForm)
         ) { response in
           XCTAssertEqual(response.status, .created)
+          let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
           let object = try self.json(response.body)
           requestURI = object["request_uri"] as? String
           XCTAssertEqual(object["expires_in"] as? Int, 90)
@@ -378,6 +381,8 @@ final class RemoteOAuthAuthorizationServerHTTPTests: XCTestCase, @unchecked Send
         ) { response in
           XCTAssertEqual(response.status, .badRequest)
           XCTAssertEqual(try self.error(response.body), "invalid_grant")
+          let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+          XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
         }
         let codeProof = try self.dpop(
           dpopKey, dpopJWK, jti: "remote-public-code", nonce: try XCTUnwrap(tokenNonce),
@@ -389,6 +394,9 @@ final class RemoteOAuthAuthorizationServerHTTPTests: XCTestCase, @unchecked Send
           body: ByteBuffer(string: codeForm)
         ) { response in
           XCTAssertEqual(response.status, .ok)
+          let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
           let object = try self.json(response.body)
           XCTAssertEqual(object["token_type"] as? String, "DPoP")
           XCTAssertEqual(object["scope"] as? String, "atproto")
@@ -419,6 +427,9 @@ final class RemoteOAuthAuthorizationServerHTTPTests: XCTestCase, @unchecked Send
           body: ByteBuffer(string: refreshForm)
         ) { response in
           XCTAssertEqual(response.status, .ok)
+          let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
           rotatedRefresh = try self.json(response.body)["refresh_token"] as? String
           XCTAssertNotEqual(rotatedRefresh, originalRefresh)
         }
@@ -435,6 +446,8 @@ final class RemoteOAuthAuthorizationServerHTTPTests: XCTestCase, @unchecked Send
         ) { response in
           XCTAssertEqual(response.status, .badRequest)
           XCTAssertEqual(try self.error(response.body), "invalid_grant")
+          let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+          XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
         }
         let revokeForm = self.form([
           ("token", try XCTUnwrap(accessToken)), ("client_id", self.clientID.absoluteString),
@@ -451,6 +464,9 @@ final class RemoteOAuthAuthorizationServerHTTPTests: XCTestCase, @unchecked Send
         ) { response in
           XCTAssertEqual(response.status, .ok)
           XCTAssertEqual(response.headers[.cacheControl], "no-store")
+          let issuedNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
         }
       }
       try await fixture.control.close()
@@ -1829,6 +1845,214 @@ final class RemoteOAuthAuthorizationServerHTTPTests: XCTestCase, @unchecked Send
             the screen that authorises it.
             """
           )
+        }
+      }
+      try await fixture.control.close()
+    } catch {
+      try? await fixture.control.close()
+      throw error
+    }
+  }
+
+  func testProofBearingOAuthResponsesEmitValidDPoPNonceAndChainWithoutExtraChallenges() async throws {
+    let fixture = try await makeFixture(metadata: try publicMetadata())
+    defer { try? FileManager.default.removeItem(at: fixture.root) }
+    let dpopKey = P256.Signing.PrivateKey()
+    let dpopJWK = try jwk(dpopKey)
+    let verifier = "remote-oauth-dpop-nonce-chain-verifier-000000000000000"
+    let challenge = Data(SHA256.hash(data: Data(verifier.utf8))).base64URLEncodedString()
+    let validPARForm = form([
+      ("client_id", clientID.absoluteString), ("redirect_uri", redirectURI.absoluteString),
+      ("response_type", "code"), ("scope", "atproto"), ("state", "nonce-chain-state"),
+      ("code_challenge", challenge), ("code_challenge_method", "S256"),
+    ])
+    let parTarget = try OAuthDPoPProofValidator.normalizedTarget(
+      issuer.appending(path: "oauth/par"))
+    let tokenTarget = try OAuthDPoPProofValidator.normalizedTarget(
+      issuer.appending(path: "oauth/token"))
+    let revokeTarget = try OAuthDPoPProofValidator.normalizedTarget(
+      issuer.appending(path: "oauth/revoke"))
+    let exposeHeaders = HTTPField.Name("Access-Control-Expose-Headers")!
+    let originHeader = HTTPField.Name("Origin")!
+    @Sendable func browserFormHeaders(dpop: String? = nil) -> HTTPFields {
+      var headers: HTTPFields = [.contentType: "application/x-www-form-urlencoded"]
+      if let dpop { headers[dpopHeader] = dpop }
+      headers[originHeader] = "https://catmos.app"
+      return headers
+    }
+    do {
+      let app = fixture.server.buildApplication(
+        logger: Logger(label: "RemoteOAuthAuthorizationServerHTTPTests.dpopNonceChain"))
+      try await app.test(.live) { client in
+        // A structurally malformed request with no DPoP header must not receive a nonce.
+        try await client.execute(
+          uri: "/oauth/par", method: .post, headers: browserFormHeaders(),
+          body: ByteBuffer(string: "client_id=not-a-valid-par")
+        ) { response in
+          XCTAssertEqual(response.status, .badRequest)
+          XCTAssertEqual(try self.error(response.body), "invalid_request")
+          XCTAssertNil(response.headers[dpopNonceHeader])
+        }
+
+        // First proof-bearing PAR without a nonce receives a single challenge nonce.
+        var initialNonce: String?
+        try await client.execute(
+          uri: "/oauth/par", method: .post, headers: browserFormHeaders(),
+          body: ByteBuffer(string: validPARForm)
+        ) { response in
+          XCTAssertEqual(response.status, .badRequest)
+          XCTAssertEqual(try self.error(response.body), "use_dpop_nonce")
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          XCTAssertEqual(response.headers[exposeHeaders], "DPoP-Nonce, WWW-Authenticate")
+          initialNonce = response.headers[dpopNonceHeader]
+        }
+
+        // A proof-bearing scope error (rejected during form/scope admission) still
+        // returns a valid DPoP-Nonce so strict ATProto clients stay synchronized.
+        let invalidScopeForm = form([
+          ("client_id", clientID.absoluteString), ("redirect_uri", redirectURI.absoluteString),
+          ("response_type", "code"), ("scope", "atproto openid"), ("state", "bad-scope-state"),
+          ("code_challenge", challenge), ("code_challenge_method", "S256"),
+        ])
+        let invalidScopeProof = try self.dpop(
+          dpopKey, dpopJWK, jti: "nonce-chain-bad-scope",
+          nonce: try XCTUnwrap(initialNonce), target: parTarget)
+        try await client.execute(
+          uri: "/oauth/par", method: .post,
+          headers: browserFormHeaders(dpop: invalidScopeProof),
+          body: ByteBuffer(string: invalidScopeForm)
+        ) { response in
+          XCTAssertEqual(response.status, .badRequest)
+          XCTAssertEqual(try self.error(response.body), "invalid_scope")
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          let issued = try XCTUnwrap(response.headers[dpopNonceHeader])
+          XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issued))
+        }
+
+        // Successful PAR returns 201 Created WITH a valid DPoP-Nonce header.
+        let parProof = try self.dpop(
+          dpopKey, dpopJWK, jti: "nonce-chain-par",
+          nonce: try XCTUnwrap(initialNonce), target: parTarget)
+        var requestURI: String?
+        var parResponseNonce: String?
+        try await client.execute(
+          uri: "/oauth/par", method: .post, headers: browserFormHeaders(dpop: parProof),
+          body: ByteBuffer(string: validPARForm)
+        ) { response in
+          XCTAssertEqual(response.status, .created)
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          XCTAssertEqual(response.headers[exposeHeaders], "DPoP-Nonce, WWW-Authenticate")
+          parResponseNonce = response.headers[dpopNonceHeader]
+          XCTAssertTrue(
+            fixture.runtime.dpopNonceService.isValid(try XCTUnwrap(parResponseNonce)))
+          requestURI = try self.json(response.body)["request_uri"] as? String
+        }
+
+        // Complete browser authorization to obtain an authorization code.
+        let authorize =
+          "/oauth/authorize?client_id=\(encode(self.clientID.absoluteString))&request_uri=\(encode(try XCTUnwrap(requestURI)))"
+        var loginCookie: String?
+        var loginCSRF: String?
+        try await client.execute(uri: authorize, method: .get) { response in
+          XCTAssertEqual(response.status, .ok)
+          loginCookie = self.cookie(response.headers[setCookieHeader])
+          loginCSRF = try fixture.runtime.browserSessionService.verify(
+            try XCTUnwrap(loginCookie)).csrfToken
+        }
+        var consentCookie: String?
+        var consentCSRF: String?
+        try await client.execute(
+          uri: "/oauth/authorize", method: .post,
+          headers: formHeaders(cookie: try XCTUnwrap(loginCookie)),
+          body: ByteBuffer(
+            string: self.form([
+              ("csrf", try XCTUnwrap(loginCSRF)), ("handle", self.handle),
+              ("password", self.password),
+            ]))
+        ) { response in
+          XCTAssertEqual(response.status, .ok)
+          consentCookie = self.cookie(response.headers[setCookieHeader])
+          consentCSRF = try fixture.runtime.browserSessionService.verify(
+            try XCTUnwrap(consentCookie)).csrfToken
+        }
+        var code: String?
+        try await client.execute(
+          uri: "/oauth/authorize/consent", method: .post,
+          headers: formHeaders(cookie: try XCTUnwrap(consentCookie)),
+          body: ByteBuffer(
+            string: self.form([
+              ("csrf", try XCTUnwrap(consentCSRF)), ("decision", "approve"),
+            ]))
+        ) { response in
+          XCTAssertEqual(response.status, .found)
+          let destination = try XCTUnwrap(
+            URLComponents(string: try XCTUnwrap(response.headers[.location])))
+          code = destination.queryItems?.first(where: { $0.name == "code" })?.value
+        }
+
+        // Exchange authorization code using the nonce from PAR 201 directly (no 400 retry).
+        let codeForm = self.form([
+          ("grant_type", "authorization_code"), ("client_id", self.clientID.absoluteString),
+          ("redirect_uri", self.redirectURI.absoluteString), ("code", try XCTUnwrap(code)),
+          ("code_verifier", verifier),
+        ])
+        let codeProof = try self.dpop(
+          dpopKey, dpopJWK, jti: "nonce-chain-code",
+          nonce: try XCTUnwrap(parResponseNonce), target: tokenTarget)
+        var tokenResponseNonce: String?
+        var refreshToken: String?
+        try await client.execute(
+          uri: "/oauth/token", method: .post, headers: browserFormHeaders(dpop: codeProof),
+          body: ByteBuffer(string: codeForm)
+        ) { response in
+          XCTAssertEqual(response.status, .ok)
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          XCTAssertEqual(response.headers[exposeHeaders], "DPoP-Nonce, WWW-Authenticate")
+          tokenResponseNonce = response.headers[dpopNonceHeader]
+          XCTAssertTrue(
+            fixture.runtime.dpopNonceService.isValid(try XCTUnwrap(tokenResponseNonce)))
+          refreshToken = try self.json(response.body)["refresh_token"] as? String
+        }
+
+        // Refresh using the nonce from the code exchange directly.
+        let refreshForm = self.form([
+          ("grant_type", "refresh_token"), ("client_id", self.clientID.absoluteString),
+          ("refresh_token", try XCTUnwrap(refreshToken)),
+        ])
+        let refreshProof = try self.dpop(
+          dpopKey, dpopJWK, jti: "nonce-chain-refresh",
+          nonce: try XCTUnwrap(tokenResponseNonce), target: tokenTarget)
+        var refreshResponseNonce: String?
+        var rotatedAccessToken: String?
+        try await client.execute(
+          uri: "/oauth/token", method: .post, headers: browserFormHeaders(dpop: refreshProof),
+          body: ByteBuffer(string: refreshForm)
+        ) { response in
+          XCTAssertEqual(response.status, .ok)
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          refreshResponseNonce = response.headers[dpopNonceHeader]
+          XCTAssertTrue(
+            fixture.runtime.dpopNonceService.isValid(try XCTUnwrap(refreshResponseNonce)))
+          rotatedAccessToken = try self.json(response.body)["access_token"] as? String
+        }
+
+        // Revoke using the nonce from the refresh response directly.
+        let revokeForm = self.form([
+          ("token", try XCTUnwrap(rotatedAccessToken)),
+          ("client_id", self.clientID.absoluteString),
+          ("token_type_hint", "access_token"),
+        ])
+        let revokeProof = try self.dpop(
+          dpopKey, dpopJWK, jti: "nonce-chain-revoke",
+          nonce: try XCTUnwrap(refreshResponseNonce), target: revokeTarget)
+        try await client.execute(
+          uri: "/oauth/revoke", method: .post, headers: browserFormHeaders(dpop: revokeProof),
+          body: ByteBuffer(string: revokeForm)
+        ) { response in
+          XCTAssertEqual(response.status, .ok)
+          XCTAssertEqual(response.headers[values: dpopNonceHeader].count, 1)
+          let revokeNonce = try XCTUnwrap(response.headers[dpopNonceHeader])
+          XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(revokeNonce))
         }
       }
       try await fixture.control.close()

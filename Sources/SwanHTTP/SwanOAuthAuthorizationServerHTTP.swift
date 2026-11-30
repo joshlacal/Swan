@@ -183,19 +183,27 @@ func registerOAuthAuthorizationServerEndpoints(
       requestBodyAdmission: requestBodyAdmission)
   }
   router.post("/oauth/token") { request, context async -> Response in
-    await exchangeOAuthServerToken(
-      request: request, context: context, configuration: configuration, runtime: runtime,
-      loginClientIdentityPolicy: loginClientIdentityPolicy,
-      requestBodyAdmission: requestBodyAdmission)
+    SwanDPoPHeaders.decorateAuthorizationServerResponse(
+      await exchangeOAuthServerToken(
+        request: request, context: context, configuration: configuration, runtime: runtime,
+        loginClientIdentityPolicy: loginClientIdentityPolicy,
+        requestBodyAdmission: requestBodyAdmission),
+      request: request,
+      runtime: runtime
+    )
   }
   router.on("/oauth/token", method: .options) { _, _ -> Response in
     oauthAPICORSPreflightResponse()
   }
   router.post("/oauth/revoke") { request, context async -> Response in
-    await revokeOAuthServerToken(
-      request: request, context: context, configuration: configuration, runtime: runtime,
-      loginClientIdentityPolicy: loginClientIdentityPolicy,
-      requestBodyAdmission: requestBodyAdmission)
+    SwanDPoPHeaders.decorateAuthorizationServerResponse(
+      await revokeOAuthServerToken(
+        request: request, context: context, configuration: configuration, runtime: runtime,
+        loginClientIdentityPolicy: loginClientIdentityPolicy,
+        requestBodyAdmission: requestBodyAdmission),
+      request: request,
+      runtime: runtime
+    )
   }
   router.on("/oauth/revoke", method: .options) { _, _ -> Response in
     oauthAPICORSPreflightResponse()
@@ -216,10 +224,14 @@ func registerOAuthAuthorizationServerPAREndpoint(
   requestBodyAdmission: SwanRequestBodyAdmissionConfiguration
 ) {
   router.post("/oauth/par") { request, context async -> Response in
-    await handleOAuthServerPAR(
-      request: request, context: context, configuration: configuration, runtime: runtime,
-      loginClientIdentityPolicy: loginClientIdentityPolicy,
-      requestBodyAdmission: requestBodyAdmission)
+    SwanDPoPHeaders.decorateAuthorizationServerResponse(
+      await handleOAuthServerPAR(
+        request: request, context: context, configuration: configuration, runtime: runtime,
+        loginClientIdentityPolicy: loginClientIdentityPolicy,
+        requestBodyAdmission: requestBodyAdmission),
+      request: request,
+      runtime: runtime
+    )
   }
   router.on("/oauth/par", method: .options) { _, _ -> Response in
     oauthAPICORSPreflightResponse()

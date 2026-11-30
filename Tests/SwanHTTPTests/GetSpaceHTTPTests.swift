@@ -146,6 +146,8 @@ final class GetSpaceHTTPTests: XCTestCase, @unchecked Sendable {
                 try await client.execute(uri: uri, method: .get, headers: validAuthority) { response in
                     XCTAssertEqual(response.status, .ok)
                     self.assertNoStore(response)
+                    let issuedNonce = try XCTUnwrap(response.headers[HTTPField.Name("DPoP-Nonce")!])
+                    XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
                 }
                 // A verified replay is generic denial rather than another
                 // challenge, and cannot cause another directory lookup.
@@ -159,6 +161,8 @@ final class GetSpaceHTTPTests: XCTestCase, @unchecked Sendable {
                     XCTAssertEqual(response.status, .badRequest)
                     self.assertNoStore(response)
                     XCTAssertEqual(try self.errorCode(response.body), "SpaceNotFound")
+                    let issuedNonce = try XCTUnwrap(response.headers[HTTPField.Name("DPoP-Nonce")!])
+                    XCTAssertTrue(fixture.runtime.dpopNonceService.isValid(issuedNonce))
                 }
             }
             try await fixture.directory.close()

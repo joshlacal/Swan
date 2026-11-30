@@ -757,6 +757,8 @@ final class LegacySessionHTTPTests: XCTestCase, @unchecked Sendable {
             ]
             try await client.execute(uri: path + query, method: .get, headers: headers) { response in
                 XCTAssertEqual(response.status, .ok, self.body(response))
+                let issuedNonce = try XCTUnwrap(response.headers[HTTPField.Name("DPoP-Nonce")!])
+                XCTAssertTrue(fixture.oauthRuntime.dpopNonceService.isValid(issuedNonce))
                 let token = try XCTUnwrap(try self.json(response)["token"] as? String)
                 let claims = try XCTUnwrap(
                     JSONSerialization.jsonObject(
@@ -811,6 +813,8 @@ final class LegacySessionHTTPTests: XCTestCase, @unchecked Sendable {
                 headers: [.authorization: "DPoP \(tokens.accessToken)", HTTPField.Name("DPoP")!: sessionProof]
             ) { response in
                 XCTAssertEqual(response.status, .ok, self.body(response))
+                let issuedNonce = try XCTUnwrap(response.headers[HTTPField.Name("DPoP-Nonce")!])
+                XCTAssertTrue(fixture.oauthRuntime.dpopNonceService.isValid(issuedNonce))
                 XCTAssertEqual(try self.json(response)["did"] as? String, self.did)
                 XCTAssertEqual(try self.json(response)["handle"] as? String, self.handle)
             }

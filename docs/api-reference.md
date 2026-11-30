@@ -534,7 +534,7 @@ The second line is the response header. Use `atproto-space-record` for `getRecor
 
 ## OAuth 2.1 and authorization server endpoints
 
-Swan acts as an OAuth 2.1 Authorization Server and Protected Resource Server.
+Swan acts as an OAuth 2.1 Authorization Server and Protected Resource Server. Every response to a DPoP proof-bearing request on `/oauth/par`, `/oauth/token`, `/oauth/revoke`, and authenticated OAuth `/xrpc/*` routes emits a current `DPoP-Nonce` header (exposed via `Access-Control-Expose-Headers`) in addition to `use_dpop_nonce` challenge responses.
 
 | Path | Method | Standard | Description |
 |---|---|---|---|
