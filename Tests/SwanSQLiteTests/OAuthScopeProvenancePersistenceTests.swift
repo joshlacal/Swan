@@ -246,6 +246,67 @@ final class OAuthScopeProvenancePersistenceTests: XCTestCase {
         }
     }
 
+    func testBlueskySizedExpandedGrantRoundTripsThroughSQLitePersistence() async throws {
+        // Grouped multi-lxm rpc scope (~5.6 KiB, exceeding both the old 1,024-byte
+        // `validScope` cap and `validText`'s 4,096-byte cap) alongside >170 concrete
+        // per-method scopes totaling >12 KiB.
+        let groupedLxms = (0 ..< 115).map { "lxm=app.bsky.feed.methodNumber\($0)WithRealisticName" }
+        let groupedRpcScope = "rpc?aud=did:web:api.bsky.app%23bsky_appview&" + groupedLxms.joined(separator: "&")
+        XCTAssertGreaterThan(groupedRpcScope.utf8.count, 4_096)
+
+        var expandedScopes: Set<String> = [
+            "atproto",
+            groupedRpcScope,
+            "blob:*/*",
+        ]
+        for index in 0 ..< 170 {
+            expandedScopes.insert("rpc:chat.bsky.convo.action\(index)?aud=did:web:api.bsky.chat%23bsky_chat")
+        }
+        let requestedScopes: Set<String> = [
+            "atproto",
+            "include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview",
+            "include:chat.bsky.authFullChatClient?aud=did:web:api.bsky.chat%23bsky_chat",
+            "blob:*/*",
+        ]
+        var provenance = OAuthScopeProvenance()
+        provenance.record(["aud", "lxm"], for: groupedRpcScope)
+
+        try await withControlDatabase { database in
+            let accessDigest = Data(repeating: 0x77, count: 32)
+            try await self.mint(
+                binding: self.binding(
+                    scopes: expandedScopes,
+                    scopesRequested: requestedScopes,
+                    provenance: provenance
+                ),
+                accessDigest: accessDigest,
+                into: database
+            )
+
+            let reloaded = try await database.validatedAccessToken(
+                accessTokenDigest: accessDigest,
+                requireActiveSubject: false,
+                now: Self.now.addingTimeInterval(1)
+            )
+            XCTAssertEqual(reloaded.binding.scopes, expandedScopes)
+            XCTAssertEqual(reloaded.binding.requestedScopes, requestedScopes)
+            XCTAssertEqual(reloaded.binding.scopeProvenance, provenance)
+
+            // Scopes past the 16,384-byte persisted cap are still rejected fail-closed.
+            let oversized = "repo:" + String(repeating: "a", count: 16_385 - "repo:".utf8.count)
+            do {
+                try await self.mint(
+                    binding: self.binding(scopes: ["atproto", oversized]),
+                    accessDigest: Data(repeating: 0x78, count: 32),
+                    into: database
+                )
+                XCTFail("persisting a scope past 16,384 bytes must fail")
+            } catch let error as OAuthControlStoreError {
+                XCTAssertEqual(error, .invalidInput)
+            }
+        }
+    }
+
     // MARK: helpers
 
     private static let now = Date(timeIntervalSince1970: 1_750_000_000)

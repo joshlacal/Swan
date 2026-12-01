@@ -16,23 +16,28 @@ exact points at which that happens.
 ## Two budgets
 
 They measure different strings, are enforced in different places, and blame
-different parties. The numbers currently coincide; the budgets do not.
+different parties.
 
 | budget | measures | enforced at | reported as |
 |---|---|---|---|
 | **raw input** | exactly the bytes the client sent in `scope`, before any Swan transformation | the wire, at PAR and at the localhost bridge | `invalid_request` — the client sent too much |
-| **expanded grant** | what Swan holds *after its own* rewrites: `authority=self` resolved to the subject DID today, plus permission-set expansion when that ships | token mint, and persistence | a server-side failure — Swan's expansion grew a legal request past the limit |
+| **expanded grant** | what Swan holds *after its own* rewrites: `include:` expansion, `expandSpaceCollections`, and `authority=self` resolved to the subject DID | token mint, and persistence | a server-side failure — Swan's expansion grew a legal request past the limit |
 
-| bound | value |
-|---|---|
-| bytes per scope | 1024 |
-| scopes per request | 64 |
-| bytes per whole `scope` parameter | 8192 |
+| bound | raw input | expanded grant |
+|---|---|---|
+| bytes per scope | 1024 | 16384 |
+| scopes per request / grant | 64 | 256 |
+| bytes per whole `scope` set | 8192 | 32768 |
 
-A short request can exceed the expanded-grant budget without ever approaching
-the raw-input one. That is why the two are named separately: the failure belongs
-to Swan, not to the client, and it must not be reported as though the client had
-sent something oversized.
+A short request can exceed the raw-input bounds after permission-set expansion —
+for example, Bluesky's `include:app.bsky.authFullApp` expands a single
+multi-`lxm` `rpc` scope carrying 113+ methods (~4.3 KiB) plus 18+ repo
+collections, and combined with `include:chat.bsky.authFullChatClient` and
+app-specific scopes (or per-method sets expanding past 160 scopes / ~12–16 KiB)
+requires a larger post-expansion budget while keeping the wire-input cap tight.
+Naming the two budgets separately ensures an expansion overflow is attributed to
+Swan rather than reported as though the client had sent an oversized wire
+request.
 
 ## Divergences from upstream
 
