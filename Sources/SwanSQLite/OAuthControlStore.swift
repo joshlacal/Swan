@@ -2765,14 +2765,22 @@ public actor SQLiteControlDatabase: OAuthControlStore, OAuthAuthorizationGrantSt
         !value.isEmpty && value.utf8.count <= 4_096 && !value.utf8.contains(0)
     }
 
-    /// Per-element persistence gate. The byte cap is 1024, not 256 (§9-D9): one
-    /// cap at every surviving layer, because a `space:` grant with a
-    /// multi-valued `collection` list blows past 256 bytes with three or four
-    /// NSIDs and upstream imposes no length limit at all. Raising it is
-    /// read-compatible — every existing row is ≤ 256 bytes and re-validates
-    /// under the larger bound, so there is no data rewrite.
+    /// Maximum UTF-8 byte length of a single persisted scope string, aligned
+    /// with `OAuthScopeBudget.expandedGrant.bytesPerScope`.
+    private static let maximumPersistedScopeBytes = 16_384
+
+    /// Per-element persistence gate. Sized to match
+    /// `OAuthScopeBudget.expandedGrant.bytesPerScope` (16,384 bytes) rather than
+    /// the 1,024-byte raw-input wire cap (§9-D9, §9-D17): a single expanded
+    /// permission-set entry such as `app.bsky.authFullApp`'s multi-`lxm` `rpc`
+    /// scope (~4.3 KiB for 113+ methods) exceeds both 1,024 and `validText`'s
+    /// 4,096-byte cap. Raw wire scopes remain bounded to 1,024 bytes by
+    /// `OAuthScopeBudget.rawInput` at PAR and registration. Raising this gate is
+    /// read-compatible — every existing row re-validates under the larger bound,
+    /// so there is no data rewrite.
     private func validScope(_ value: String) -> Bool {
-        validText(value) && value.utf8.count <= 1_024 &&
+        !value.isEmpty && value.utf8.count <= Self.maximumPersistedScopeBytes &&
+            !value.utf8.contains(0) &&
             value.unicodeScalars.allSatisfy {
                 !$0.properties.isWhitespace && !CharacterSet.controlCharacters.contains($0)
             }

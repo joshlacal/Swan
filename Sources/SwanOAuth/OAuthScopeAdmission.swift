@@ -5,28 +5,30 @@ import SwanStorage
 /// A bounded scope budget.
 ///
 /// **There are two of these, and they must stay two** (spec §9-D17, §9-D9's
-/// third correction) even while the numbers coincide, because they measure
-/// different strings, are enforced in different places, and blame different
-/// parties:
+/// third correction), because they measure different strings, are enforced in
+/// different places, and blame different parties:
 ///
 /// | budget | measures | enforced at | at fault |
 /// |---|---|---|---|
 /// | ``rawInput`` | exactly the bytes the client sent, before any Swan transformation | the wire tokenizers | the client — `invalid_request` at PAR |
-/// | ``expandedGrant`` | what Swan holds *after its own* transformations: `self` → subject DID, and (Phase 2) `include:` expansion and `expandSpaceCollections` | token mint and persistence | **Swan** — its expansion grew a legal request past the limit |
+/// | ``expandedGrant`` | what Swan holds *after its own* transformations: `include:` expansion, `expandSpaceCollections`, and `self` → subject DID | token mint and persistence | **Swan** — its expansion grew a legal request past the limit |
 ///
-/// The motivating failure is asymmetric and real: an 80-byte
-/// `include:com.example.permission-set`, or a bare `space:com.example.type`,
-/// passes PAR comfortably and then inflates. Collapsing the two into one
-/// constant makes that look like the client's fault and leaves no error case to
-/// tell them apart. Phase 1 expands only `self`, which is bounded by a DID and
-/// cannot inflate materially — so the split costs nothing today and is exactly
-/// the thing that would be missing on the day `include:` lands.
+/// The motivating failure is asymmetric and real: a short `include:` request
+/// passes ``rawInput`` at PAR comfortably and then inflates substantially under
+/// Swan's own expansion — for example, Bluesky's `include:app.bsky.authFullApp`
+/// expands a single multi-`lxm` `rpc` permission covering 113+ methods (~4.3 KiB
+/// in one canonical scope string) plus 18+ repo collections, and combined with
+/// `include:chat.bsky.authFullChatClient` and additional app scopes (or
+/// per-method permission sets expanding to 160+ scopes / ~12–16 KiB) exceeds
+/// ``rawInput`` on all three axes. Collapsing the two into one constant would
+/// either force wire requests wide open or make Swan's own expansion look like
+/// the client's fault.
 ///
-/// Swan's budgets are published in `docs/` rather than advertised through an
-/// invented OAuth metadata field (§6.6, §9-D17): upstream's `oauthScopeSchema`
-/// (`oauth-types/src/oauth-scope.ts:17-19`) is `OAUTH_SCOPE_REGEXP` and nothing
-/// else — no byte cap, no token cap — so a conformant client can build a legal
-/// scope Swan refuses.
+/// Swan's budgets are published in `docs/oauth-scope-limits.md` rather than
+/// advertised through an invented OAuth metadata field (§6.6, §9-D17):
+/// upstream's `oauthScopeSchema` (`oauth-types/src/oauth-scope.ts:17-19`) is
+/// `OAUTH_SCOPE_REGEXP` and nothing else — no byte cap, no token cap — so a
+/// conformant client can build a legal scope Swan refuses.
 public struct OAuthScopeBudget: Sendable, Equatable, Hashable {
     public let bytesPerScope: Int
     public let scopeCount: Int
@@ -47,11 +49,17 @@ public struct OAuthScopeBudget: Sendable, Equatable, Hashable {
         bytesPerSet: 8192
     )
 
-    /// Measured against what Swan holds after its own rewrites.
+    /// Measured against what Swan holds after its own rewrites (`include:`
+    /// expansion, `expandSpaceCollections`, and `self` → subject DID).
+    /// Sized to admit real-world ATProto permission sets such as
+    /// `include:app.bsky.authFullApp` + `include:chat.bsky.authFullChatClient`
+    /// (both grouped multi-`lxm` entries exceeding 4 KiB per scope and
+    /// per-method sets expanding past 160 scopes / 12–16 KiB) while keeping a
+    /// strict upper bound on stored grants.
     public static let expandedGrant = OAuthScopeBudget(
-        bytesPerScope: 1024,
-        scopeCount: 64,
-        bytesPerSet: 8192
+        bytesPerScope: 16_384,
+        scopeCount: 256,
+        bytesPerSet: 32_768
     )
 }
 
