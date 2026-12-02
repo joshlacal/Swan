@@ -612,6 +612,20 @@ extension SQLiteAccountDatabase: PublicRepositoryMutationStore {
                         )
                         try await publicRepositorySQLDidMutate(index: &mutatingSQLIndex)
                     }
+                    // Keep any inbound-migration missing-blob expectations
+                    // synchronized whenever an imported record is updated or
+                    // deleted by a normal mutation (normal creates/updates
+                    // already promoted their live blobs above).
+                    if result.action == .update || result.action == .delete {
+                        let recordURI = "at://\(accountDID)/\(result.path.collection)/\(result.path.recordKey)"
+                        _ = try await connection.query(
+                            """
+                            DELETE FROM public_repository_blob_refs
+                            WHERE record_uri = ?
+                            """,
+                            [.text(recordURI)]
+                        )
+                    }
                 }
 
                 let advanced = try await connection.query(

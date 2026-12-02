@@ -345,10 +345,18 @@ public actor PLCAccountRotationService {
     ) async throws -> [PublicPLCOperationHistoryEntry] {
         let existing = try await historyStore.publicPLCOperationHistory()
         if !existing.isEmpty {
-            _ = try SwanPublicPLCGenesisVerifier().verifyIdentityHistory(
-                existing,
-                expectedDID: account.did
-            )
+            if let migrated = try await historyStore.migratedPLCIdentityJournal() {
+                _ = try SwanPublicPLCGenesisVerifier().verifyMigratedIdentityHistory(
+                    existing,
+                    adoptedSequence: migrated.adoptedSequence,
+                    expectedDID: account.did
+                )
+            } else {
+                _ = try SwanPublicPLCGenesisVerifier().verifyIdentityHistory(
+                    existing,
+                    expectedDID: account.did
+                )
+            }
             return existing
         }
         guard let journal = try await store.plcAccountPreparationJournal(),

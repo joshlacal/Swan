@@ -91,6 +91,20 @@ public protocol PublicPLCIdentityHistoryStore: Sendable {
 
     func publicPLCOperationHistory() async throws
         -> [PublicPLCOperationHistoryEntry]
+
+    /// Returns the durable inbound-migration adoption journal when this account
+    /// adopted an external `did:plc:` identity rather than creating its genesis
+    /// operation on Swan. Defaults to `nil` for Swan-origin accounts and test
+    /// doubles that do not model inbound migration.
+    func migratedPLCIdentityJournal() async throws
+        -> PublicMigratedPLCIdentityJournal?
+}
+
+public extension PublicPLCIdentityHistoryStore {
+    func migratedPLCIdentityJournal() async throws
+        -> PublicMigratedPLCIdentityJournal? {
+        nil
+    }
 }
 
 /// The crypto implementation lives in SwanAccounts, while SQLite and public

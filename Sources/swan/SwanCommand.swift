@@ -6652,10 +6652,19 @@ extension SwanCommand {
                 }
                 do {
                     let history = try await database.publicPLCOperationHistory()
-                    let identity = try SwanPublicPLCGenesisVerifier().verifyIdentityHistory(
-                        history,
-                        expectedDID: canonicalDID
-                    )
+                    let identity: PublicPLCIdentityState
+                    if let migrated = try await database.migratedPLCIdentityJournal() {
+                        identity = try SwanPublicPLCGenesisVerifier().verifyMigratedIdentityHistory(
+                            history,
+                            adoptedSequence: migrated.adoptedSequence,
+                            expectedDID: canonicalDID
+                        )
+                    } else {
+                        identity = try SwanPublicPLCGenesisVerifier().verifyIdentityHistory(
+                            history,
+                            expectedDID: canonicalDID
+                        )
+                    }
                     guard case let .p256(publicKey) = try PLCDIDKeyCodec.decode(
                         identity.signingDIDKey
                     ) else {

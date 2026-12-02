@@ -513,14 +513,27 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
                 body: request.body,
                 maximumBytes: importLimits.maximumCARBytes
             )
-            _ = try await database.installInboundMigratedRepository(
+            let installedState = try await database.installInboundMigratedRepository(
                 from: source,
                 signingKey: signingKey,
                 limits: importLimits,
                 now: Date()
             )
-            if account.status == .active {
+            // When importing into an already-active account, refresh the live
+            // public read generation AND publish a durable `#sync` head event
+            // so firehose subscribers learn about the replacement commit/rev
+            // before any subsequent normal commit references it.
+            let postImportAccount = try await controlStore.account(did: principal.did)
+            if postImportAccount?.status == .active {
                 await accountDirectory.refreshPublicReadGenerationAfterMigration(did: principal.did)
+                if let lifecycleEmitter {
+                    let requestUUID = "import-repo:\(installedState.revision):\(installedState.commitCID.string)"
+                    try await lifecycleEmitter.emitManualSync(
+                        did: principal.did,
+                        requestUUID: requestUUID,
+                        now: Date()
+                    )
+                }
             }
             return Response(status: .ok, headers: [.cacheControl: "no-store"])
         } catch let failure as MigrationAuthFailure {
