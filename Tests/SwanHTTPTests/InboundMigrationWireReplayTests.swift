@@ -276,6 +276,19 @@ private final class DataCARByteSource: PublicRepositoryCARByteSource, @unchecked
     }
 }
 
+private struct WireReplayPLCAccountStoreOpener: PLCAccountPreparationAccountStoreOpener {
+    let directory: SQLitePreMigratedAccountDirectory
+
+    func openPLCAccountPreparationStore(
+        did: String
+    ) async throws -> any PLCAccountPreparationAccountStore {
+        guard let db = try await directory.migrationAccountDatabase(did: did) else {
+            throw PLCAccountPreparationStoreError.unavailable
+        }
+        return db
+    }
+}
+
 // MARK: - Wire-Replay & Security Test Suite
 
 final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
@@ -2351,6 +2364,334 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
             let persistedHead = try XCTUnwrap(loadedPersistedHead)
             XCTAssertEqual(persistedHead.commitCID, winnerHead.commitCID)
             XCTAssertEqual(persistedHead.revision, winnerHead.revision)
+        }
+    }
+
+    // MARK: - Test 5: Codex Round-2 Regression Invariants
+
+    func testCodexRound2ReachabilityActiveImportSyncAndKeyRotation() async throws {
+        // Covers:
+        // (1) P1: Deleted/replaced imported public record does NOT allow a later
+        //     staged upload of that blob CID to auto-promote to `public` (both
+        //     normal mutation pruning AND live reachability re-check in
+        //     `promoteImportedPublicBlobReferenceIfExpected`).
+        // (2) P2: `importRepo` into an already-active account publishes a durable
+        //     head `#sync` firehose event referencing the newly imported commit/rev.
+        // (3) P2: An inbound-migrated account (foreign K256 genesis -> Swan P-256
+        //     cutover at gen 1) can rotate its PLC keys to generation 2 via
+        //     `PLCAccountRotationService.rotate(did:)` AND still passes cold-restart
+        //     public repository admission.
+        let harness = try await makeHarness()
+        let activeHarness = NIOLockedValueBox<Harness?>(harness)
+        addTeardownBlock {
+            if let h = activeHarness.withLockedValue({ let v = $0; $0 = nil; return v }) {
+                await h.close()
+            }
+        }
+
+        let inviteCode = try await mintInvite(in: harness)
+        let oldIdentity = try await createOldAccountIdentityK256(
+            handle: "erin.bsky.social",
+            in: harness.plcClient
+        )
+        let avatarBytes = Data("erin-avatar-png-bytes-111".utf8)
+        let deletedPostImageBytes = Data("erin-deleted-post-image-bytes-222".utf8)
+        let replacementImageBytes = Data("erin-active-reimport-image-bytes-333".utf8)
+        let initialCAR = try await buildSourceCAR(
+            did: oldIdentity.did,
+            signingKey: oldIdentity.signingKey,
+            avatarBytes: avatarBytes,
+            imageBytes: deletedPostImageBytes
+        )
+        let activeReimportCAR = try await buildSourceCAR(
+            did: oldIdentity.did,
+            signingKey: oldIdentity.signingKey,
+            avatarBytes: avatarBytes,
+            imageBytes: replacementImageBytes
+        )
+
+        let createJWT = try await ServiceJWT.mint(
+            issuer: oldIdentity.did,
+            audience: Self.serviceDID,
+            lexiconMethod: "com.atproto.server.createAccount",
+            signer: oldIdentity.signingKey
+        )
+
+        let app = harness.server.buildApplication(
+            logger: Logger(label: "InboundMigrationWireReplayTests.codex2")
+        )
+        try await app.test(.live) { client in
+            var accessJWT = ""
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(createJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "erin.swan.place",
+                    "email": "erin@example.com",
+                    "password": "ErinPassword!2026",
+                    "inviteCode": inviteCode,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                accessJWT = try XCTUnwrap(json["accessJwt"] as? String)
+            }
+
+            // Import initial CAR (profile references avatarBytes, post references deletedPostImageBytes).
+            // Upload ONLY avatarBytes; leave deletedPostImageBytes un-uploaded!
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.ipld.car",
+                    .contentLength: String(initialCAR.carBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: initialCAR.carBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.uploadBlob",
+                method: .post,
+                headers: [
+                    .contentType: "image/png",
+                    .contentLength: String(avatarBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: avatarBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            // Cut over PLC and activate account.
+            var recommended: [String: Any] = [:]
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.getRecommendedDidCredentials",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                recommended = try self.decodeJSON(response.body)
+            }
+            let rotationKeys = try XCTUnwrap(recommended["rotationKeys"] as? [String])
+            let alsoKnownAs = try XCTUnwrap(recommended["alsoKnownAs"] as? [String])
+            let verificationMethods = try XCTUnwrap(recommended["verificationMethods"] as? [String: String])
+            let servicesJSON = try XCTUnwrap(recommended["services"] as? [String: [String: String]])
+            let pdsEndpoint = try XCTUnwrap(servicesJSON["atproto_pds"]?["endpoint"])
+            let unsignedCutover = PLCUnsignedOperation.regular(try PLCUnsignedRegularOperation(
+                rotationKeys: rotationKeys + [oldIdentity.rotationKey.didKey],
+                verificationMethods: verificationMethods,
+                alsoKnownAs: alsoKnownAs,
+                services: ["atproto_pds": PLCService(type: "AtprotoPersonalDataServer", endpoint: pdsEndpoint)],
+                prev: oldIdentity.genesisCID
+            ))
+            let signedCutover = try await PLCOperationCodec.sign(
+                unsignedCutover,
+                with: oldIdentity.rotationKey
+            )
+            let opObj = try JSONSerialization.jsonObject(with: try signedCutover.canonicalJSON)
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.submitPlcOperation",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: try self.jsonBody(["operation": opObj])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.activateAccount",
+                method: .post,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            // 1. Delete the post referencing deletedPostImageBytes via normal deleteRecord!
+            let postURI = "at://\(oldIdentity.did)/app.bsky.feed.post/3l55555555552"
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.deleteRecord",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: try self.jsonBody([
+                    "repo": oldIdentity.did,
+                    "collection": "app.bsky.feed.post",
+                    "rkey": "3l55555555552",
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            let loadedActiveDB = try await harness.directory.migrationAccountDatabase(did: oldIdentity.did)
+            let activeDB = try XCTUnwrap(loadedActiveDB)
+            let remainingRefsAfterDelete = try await activeDB.connection.query(
+                "SELECT cid FROM public_repository_blob_refs WHERE record_uri = ?",
+                [.text(postURI)]
+            )
+            XCTAssertTrue(
+                remainingRefsAfterDelete.isEmpty,
+                "normal deleteRecord must prune public_repository_blob_refs for deleted record"
+            )
+
+            // Also re-insert a synthetic stale row to directly prove live
+            // reachability verification inside promoteImportedPublicBlobReferenceIfExpected!
+            _ = try await activeDB.connection.query(
+                "INSERT INTO public_repository_blob_refs(cid, record_uri) VALUES (?, ?)",
+                [.text(initialCAR.imageCID.string), .text(postURI)]
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.uploadBlob",
+                method: .post,
+                headers: [
+                    .contentType: "image/jpeg",
+                    .contentLength: String(deletedPostImageBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: deletedPostImageBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            let uploadedEdges = try await activeDB.connection.query(
+                "SELECT namespace_kind FROM blob_namespace_references WHERE cid = ? ORDER BY namespace_kind",
+                [.text(initialCAR.imageCID.string)]
+            )
+            XCTAssertEqual(
+                uploadedEdges.compactMap { $0.column("namespace_kind")?.string },
+                ["staged"],
+                "deleted record's blob must stay staged and NEVER auto-promote to public"
+            )
+            let prunedStaleRows = try await activeDB.connection.query(
+                "SELECT cid FROM public_repository_blob_refs WHERE cid = ?",
+                [.text(initialCAR.imageCID.string)]
+            )
+            XCTAssertTrue(prunedStaleRows.isEmpty, "stale public_repository_blob_refs row must be pruned")
+            try await client.execute(
+                uri: "/xrpc/com.atproto.sync.getBlob?did=\(oldIdentity.did)&cid=\(initialCAR.imageCID.string)",
+                method: .get
+            ) { response in
+                XCTAssertNotEqual(response.status, .ok)
+            }
+
+            // 2. Active-account importRepo MUST publish a durable `#sync` firehose event!
+            let syncOutboxBefore = try await activeDB.pendingPublicFirehoseOutbox()
+                .filter { $0.kind == .sync }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.ipld.car",
+                    .contentLength: String(activeReimportCAR.carBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: activeReimportCAR.carBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            let loadedPostActiveImportHead = try await activeDB.loadPublicRepositoryState()
+            let postActiveImportHead = try XCTUnwrap(loadedPostActiveImportHead)
+            let syncOutboxAfter = try await activeDB.pendingPublicFirehoseOutbox()
+                .filter { $0.kind == .sync }
+            XCTAssertEqual(
+                syncOutboxAfter.count,
+                syncOutboxBefore.count + 1,
+                "active-account importRepo must enqueue a fresh #sync outbox event"
+            )
+            let newSync = try XCTUnwrap(syncOutboxAfter.last)
+            let syncPayloadString = String(decoding: newSync.payload, as: UTF8.self)
+            XCTAssertTrue(syncPayloadString.contains(postActiveImportHead.commitCID.string))
+            XCTAssertTrue(syncPayloadString.contains(postActiveImportHead.revision))
+
+            // 3. PLC key rotation (`PLCAccountRotationService.rotate`) works on migrated accounts!
+            let rotationService = PLCAccountRotationService(
+                controlStore: harness.control,
+                accountStoreOpener: WireReplayPLCAccountStoreOpener(directory: harness.directory),
+                keyStore: harness.keyStore,
+                plcClient: harness.plcClient,
+                lifecycleEmitter: SQLitePublicLifecycleEmitter(
+                    control: harness.control,
+                    accounts: harness.directory
+                )
+            )
+            let rotated = try await rotationService.rotate(
+                did: oldIdentity.did,
+                now: Date().addingTimeInterval(60)
+            )
+            XCTAssertEqual(rotated.generation, 2)
+            XCTAssertEqual(rotated.account.signingKey?.generation, 2)
+            XCTAssertEqual(rotated.account.rotationKey?.generation, 2)
+            let plcAuditAfterRotation = try await harness.plcClient.fetchAudit(did: oldIdentity.did)
+            XCTAssertEqual(plcAuditAfterRotation.count, 3)
+
+            // Commit a new post after rotation so the repository head is signed
+            // with generation 2's key (matching Swan's post-rotation commit
+            // authentication contract) before cold-restarting from disk.
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.createRecord",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: try self.jsonBody([
+                    "repo": oldIdentity.did,
+                    "collection": "app.bsky.feed.post",
+                    "rkey": "3l66666666662",
+                    "record": [
+                        "$type": "app.bsky.feed.post",
+                        "text": "Post signed with rotated generation-2 key!",
+                        "createdAt": "2026-12-01T21:00:00.000Z",
+                    ],
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+        }
+
+        // Cold restart after migrating + rotating keys to generation 2 -> public read admission passes!
+        let savedRoot = harness.root
+        let savedPLC = harness.plcClient
+        try await harness.directory.close()
+        try await harness.control.close()
+        activeHarness.withLockedValue { $0 = nil }
+
+        let restarted = try await makeHarness(
+            existingRoot: savedRoot,
+            existingPLC: savedPLC
+        )
+        activeHarness.withLockedValue { $0 = restarted }
+        let restartedApp = restarted.server.buildApplication(
+            logger: Logger(label: "InboundMigrationWireReplayTests.codex2.restarted")
+        )
+        try await restartedApp.test(.live) { client in
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.describeRepo?repo=\(oldIdentity.did)",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["did"] as? String, oldIdentity.did)
+                XCTAssertEqual(json["handle"] as? String, "erin.swan.place")
+            }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.getRecord?repo=\(oldIdentity.did)&collection=app.bsky.feed.post&rkey=3l66666666662",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                let value = try XCTUnwrap(json["value"] as? [String: Any])
+                XCTAssertEqual(value["text"] as? String, "Post signed with rotated generation-2 key!")
+            }
         }
     }
 }

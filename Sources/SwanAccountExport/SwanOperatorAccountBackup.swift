@@ -323,6 +323,15 @@ public struct SwanOperatorAccountBackupExporter: Sendable {
         let rotationScalar = try await keyReader.key(for: rotationReference)
         let kemScalar = try await keyReader.keyIfPresent(for: AccountKEMKeyProvider.reference(accountDID: account.did))
         let continuityInventory = try await self.continuityInventory()
+        // The pinned `swan-plc-history-v1` / `swan-operator-account-secrets-v3`
+        // backup format binds `plc/history.json` to a single Swan-created
+        // genesis operation (parallel to `supportedKeyGeneration == 1` above).
+        // Inbound-migrated accounts carry a foreign genesis + adopted chain and
+        // fail closed here until a future portable history version represents
+        // adopted chains.
+        guard try await database.migratedPLCIdentityJournal() == nil else {
+            throw SwanOperatorAccountBackupError.failed
+        }
         let identityHistory = try await database.publicPLCOperationHistory()
         let secrets = try SwanOperatorAccountSecrets(
             profileID: PermissionedData0016.profileID,

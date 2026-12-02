@@ -408,27 +408,95 @@ extension SQLiteAccountDatabase {
     }
 
     /// Promotes a newly staged blob into the `'public'` namespace when it is
-    /// already referenced in `public_repository_blob_refs` (from an earlier
-    /// `com.atproto.repo.importRepo`). Blobs not referenced by imported public
-    /// records remain `.staged`.
+    /// currently referenced by a live record in the public repository (and
+    /// recorded in `public_repository_blob_refs` from an earlier
+    /// `com.atproto.repo.importRepo`). Stale rows whose records were deleted or
+    /// replaced by normal mutations are pruned without promoting the blob.
     func promoteImportedPublicBlobReferenceIfExpected(
         cid: String,
         now: Date = Date()
     ) async throws {
         try await withConnectionGate {
             try await transaction {
-                let referenced = try await connection.query(
+                let referencedRows = try await connection.query(
                     """
-                    SELECT 1 FROM public_repository_blob_refs
+                    SELECT record_uri FROM public_repository_blob_refs
                     WHERE cid = ?
-                    LIMIT 1
                     """,
                     [.text(cid)]
                 )
-                guard !referenced.isEmpty else { return }
+                guard !referencedRows.isEmpty else { return }
+
+                var stillReachable = false
+                for row in referencedRows {
+                    guard let recordURI = row.column("record_uri")?.string else {
+                        continue
+                    }
+                    let liveMatch = try await livePublicRecordReferencesBlobWithoutGate(
+                        recordURI: recordURI,
+                        blobCID: cid
+                    )
+                    if liveMatch {
+                        stillReachable = true
+                    } else {
+                        _ = try await connection.query(
+                            """
+                            DELETE FROM public_repository_blob_refs
+                            WHERE cid = ? AND record_uri = ?
+                            """,
+                            [.text(cid), .text(recordURI)]
+                        )
+                    }
+                }
+                guard stillReachable else { return }
                 try await promoteStagedPublicBlobWithoutGate(cid: cid, now: now)
             }
         }
+    }
+
+    private func livePublicRecordReferencesBlobWithoutGate(
+        recordURI: String,
+        blobCID: String
+    ) async throws -> Bool {
+        let prefix = "at://\(accountDID)/"
+        guard recordURI.hasPrefix(prefix) else { return false }
+        let remainder = recordURI.dropFirst(prefix.count)
+        let components = remainder.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count == 2 else { return false }
+        let collection = String(components[0])
+        let recordKey = String(components[1])
+        guard let path = try? PublicRepositoryPath(collection: collection, recordKey: recordKey) else {
+            return false
+        }
+        let indexRows = try await connection.query(
+            """
+            SELECT record_cid FROM public_repository_record_index
+            WHERE collection = ? AND rkey = ?
+            LIMIT 1
+            """,
+            [.text(collection), .text(recordKey)]
+        )
+        guard let recordCIDString = indexRows.first?.column("record_cid")?.string,
+              let recordCID = try? CID.parse(recordCIDString) else {
+            return false
+        }
+        let blockRows = try await connection.query(
+            """
+            SELECT bytes FROM public_repository_blocks
+            WHERE cid = ?
+            LIMIT 1
+            """,
+            [.text(recordCID.string)]
+        )
+        guard let blockBytes = blockRows.first?.column("bytes").flatMap(Data.init(sqliteData:)),
+              let value = try? RepositoryMSTValidation.decodeRecordBlock(blockBytes, for: path) else {
+            return false
+        }
+        if let record = try? PublicRepositoryRecordCodec.publicRecord(from: value, collection: collection),
+           PublicRepositoryRecordCodec.publicBlobCIDs(in: record).contains(where: { $0.string == blobCID }) {
+            return true
+        }
+        return Self.extractBlobCIDsFallback(from: value).contains(where: { $0.string == blobCID })
     }
 
     private func promoteStagedPublicBlobWithoutGate(
@@ -664,6 +732,65 @@ extension SQLiteAccountDatabase {
                 )
             }
         }
+    }
+
+    /// Returns the durable inbound-migration adoption journal when this account
+    /// adopted an external `did:plc:` identity rather than creating its genesis
+    /// operation on Swan.
+    public func migratedPLCIdentityJournal() async throws -> PublicMigratedPLCIdentityJournal? {
+        try await withReadConnectionGate {
+            let rows = try await readConnection.query(
+                """
+                SELECT request_id, genesis_operation_cid, adopted_sequence,
+                       canonical_handle, pds_origin,
+                       signing_key_reference, rotation_key_reference,
+                       public_genesis_commit_cid, stage
+                FROM plc_migrated_identity_journal
+                WHERE singleton = 1
+                LIMIT 1
+                """
+            )
+            guard let row = rows.first,
+                  let requestID = row.column("request_id")?.string,
+                  let genesisOperationCID = row.column("genesis_operation_cid")?.string,
+                  let adoptedSequence = row.column("adopted_sequence")?.integer,
+                  let canonicalHandle = row.column("canonical_handle")?.string,
+                  let pdsOrigin = row.column("pds_origin")?.string,
+                  let signingRefRaw = row.column("signing_key_reference")?.string,
+                  let rotationRefRaw = row.column("rotation_key_reference")?.string,
+                  let publicGenesisCommitCID = row.column("public_genesis_commit_cid")?.string,
+                  let stageRaw = row.column("stage")?.integer,
+                  let stage = PLCAccountPreparationStage(rawValue: stageRaw),
+                  let signingParts = Self.parseKeyReference(signingRefRaw, expectedPurpose: .signing),
+                  let rotationParts = Self.parseKeyReference(rotationRefRaw, expectedPurpose: .rotation) else {
+                return nil
+            }
+            return try PublicMigratedPLCIdentityJournal(
+                requestID: requestID,
+                genesisOperationCID: genesisOperationCID,
+                adoptedSequence: adoptedSequence,
+                canonicalHandle: canonicalHandle,
+                pdsOrigin: pdsOrigin,
+                signingKey: signingParts,
+                rotationKey: rotationParts,
+                publicGenesisCommitCID: publicGenesisCommitCID,
+                stage: stage
+            )
+        }
+    }
+
+    private static func parseKeyReference(
+        _ raw: String,
+        expectedPurpose: AccountControlKeyReference.Purpose
+    ) -> AccountControlKeyReference? {
+        let parts = raw.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              String(parts[0]) == expectedPurpose.rawValue,
+              let generation = UInt64(parts[1]),
+              generation > 0 else {
+            return nil
+        }
+        return try? AccountControlKeyReference(purpose: expectedPurpose, generation: generation)
     }
 
     /// Returns deterministic activation metadata recorded in
