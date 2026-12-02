@@ -4869,6 +4869,10 @@ extension SwanCommand {
                             sessions: legacySessionXRPC.sessions,
                             inviteService: SignupInviteService(secret: inboundMaterial.inviteSecret),
                             plcClient: plcClient,
+                            customHandleVerifier: ATProtocolHandleVerifier(
+                                policy: try .production(),
+                                http: try NIOPeerPinnedATHandleHTTPTransport()
+                            ),
                             didWebFetcher: didWebFetcher,
                             lifecycleEmitter: lifecycleEmitter,
                             loginClientIdentityPolicy: loginClientIdentityPolicy,

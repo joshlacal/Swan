@@ -108,6 +108,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
     public let sessions: DurableLegacySessionService
     public let inviteService: SignupInviteService
     public let plcClient: any PLCClient
+    private let customHandleVerifier: (any PLCHandleVerifying)?
     public let didWebFetcher: (any SwanDidWebDocumentFetching)?
     public let lifecycleEmitter: (any PublicLifecycleEventEmitting)?
     public let loginClientIdentityPolicy: SwanLoginClientIdentityPolicy
@@ -129,6 +130,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
         sessions: DurableLegacySessionService,
         inviteService: SignupInviteService,
         plcClient: any PLCClient,
+        customHandleVerifier: (any PLCHandleVerifying)? = nil,
         didWebFetcher: (any SwanDidWebDocumentFetching)? = nil,
         lifecycleEmitter: (any PublicLifecycleEventEmitting)? = nil,
         loginClientIdentityPolicy: SwanLoginClientIdentityPolicy = .direct,
@@ -148,6 +150,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
         self.sessions = sessions
         self.inviteService = inviteService
         self.plcClient = plcClient
+        self.customHandleVerifier = customHandleVerifier
         self.didWebFetcher = didWebFetcher
         self.lifecycleEmitter = lifecycleEmitter
         self.loginClientIdentityPolicy = loginClientIdentityPolicy
@@ -832,7 +835,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
                     database: database
                 )
             } catch {
-                return xrpcError(.badRequest, error: "InvalidRequest", message: "DID document does not yet point to this server with matching keys")
+                return xrpcError(.badRequest, error: "InvalidRequest", message: "DID document, account keys, or handle ownership could not be verified")
             }
 
             // Flip durable status `.deactivated -> .active`, promote DB into
@@ -921,6 +924,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
               let endpointURL = URL(string: endpoint),
               try canonicalPDSOrigin(endpointURL) == expected.pdsOrigin,
               doc.atprotoSigningKey == expected.signingDIDKey,
+              doc.rotationKeys.contains(expected.rotationDIDKey),
               doc.handle == account.canonicalHandle else {
             throw SwanError.unauthorized("PLC document does not match Swan credentials")
         }
@@ -930,9 +934,51 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
             }
         }
 
+        if !availableUserDomains.contains(where: { domain in
+            let suffix = domain.hasPrefix(".") ? domain : ".\(domain)"
+            return account.canonicalHandle.hasSuffix(suffix)
+        }) {
+            guard let customHandleVerifier else {
+                throw SwanError.unavailable("custom handle verification is unavailable")
+            }
+            _ = try await customHandleVerifier.verify(
+                plcState: doc,
+                expectedDID: account.did,
+                handle: account.canonicalHandle,
+                pdsOrigin: expected.pdsOrigin
+            )
+        }
+
         let activeEntries = verified.activeEntries
         guard !activeEntries.isEmpty else {
             throw SwanError.unauthorized("PLC active audit chain is empty")
+        }
+
+        if let journal = try await database.migratedPLCIdentityJournal() {
+            let history = try await database.publicPLCOperationHistory()
+            let terminal = try SwanPublicPLCGenesisVerifier().verifyMigratedIdentityHistory(
+                history,
+                adoptedSequence: journal.adoptedSequence,
+                expectedDID: account.did
+            )
+            guard history.map(\.cid) == activeEntries.map(\.cid),
+                  terminal.genesisOperationCID == journal.genesisOperationCID,
+                  terminal.keyGeneration == account.signingKey?.generation,
+                  terminal.keyGeneration == account.rotationKey?.generation,
+                  terminal.signingDIDKey == expected.signingDIDKey,
+                  terminal.canonicalHandle == account.canonicalHandle,
+                  terminal.pdsOrigin == expected.pdsOrigin else {
+                throw SwanError.unauthorized("persisted PLC identity does not match the active account")
+            }
+            return try await finishMigratedPLCIdentity(
+                journal: journal,
+                account: account,
+                database: database
+            )
+        }
+
+        guard account.signingKey?.generation == 1, account.rotationKey?.generation == 1 else {
+            throw SwanError.unauthorized("initial migration requires generation-one keys")
         }
 
         let isoWithFrac = ISO8601DateFormatter()
@@ -971,17 +1017,27 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
             publicGenesisCommitCID: publicGenesisCommitCID,
             stage: .submitted
         )
-        let repoState = try await database.loadPublicRepositoryState()
+        try await database.installMigratedPLCIdentity(journal: journal, activeChain: history)
+        return try await finishMigratedPLCIdentity(journal: journal, account: account, database: database)
+    }
+
+    private func finishMigratedPLCIdentity(
+        journal: PublicMigratedPLCIdentityJournal,
+        account: AccountControlAccount,
+        database: SQLiteAccountDatabase
+    ) async throws -> MigratedPLCActivationMetadata {
+        guard let repoState = try await database.loadPublicRepositoryState() else {
+            throw SwanError.unavailable("repository state is missing")
+        }
         let intent = try PLCAccountPreparationIntent(
-            requestID: requestID,
+            requestID: journal.requestID,
             did: account.did,
-            canonicalHandle: account.canonicalHandle,
-            pdsOrigin: expected.pdsOrigin,
-            repositoryRevision: repoState?.revision ?? "2222222222222",
-            operationCID: history[0].cid,
+            canonicalHandle: journal.canonicalHandle,
+            pdsOrigin: journal.pdsOrigin,
+            repositoryRevision: repoState.revision,
+            operationCID: journal.genesisOperationCID,
             stage: .submitted
         )
-        try await database.installMigratedPLCIdentity(journal: journal, activeChain: history)
         try await controlStore.installMigratedPLCPreparationIntent(intent)
         guard let metadata = try await database.migratedPLCActivationMetadata() else {
             throw SwanError.unavailable("persisted migrated PLC identity metadata is missing")
