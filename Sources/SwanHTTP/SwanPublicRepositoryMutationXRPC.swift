@@ -44,6 +44,15 @@ private final class PublicBlobUploadCounter: @unchecked Sendable {
 
 private struct PublicMutationHandlers {
     let capability: SwanPublicRepositoryMutationCapability
+    let inboundMigration: SwanInboundMigrationXRPCServer?
+
+    init(
+        capability: SwanPublicRepositoryMutationCapability,
+        inboundMigration: SwanInboundMigrationXRPCServer? = nil
+    ) {
+        self.capability = capability
+        self.inboundMigration = inboundMigration
+    }
 
     func uploadBlob(
         _ request: Request,
@@ -68,12 +77,56 @@ private struct PublicMutationHandlers {
             )
             throw PublicMutationFailure.invalidRequest
         }
-        let (blobStore, mimeType, lease, subject) = try await withPublicBlobUploadPreflightDrain(
+        let (blobStore, mimeType, lease, subject, isDeactivatedMigration) = try await withPublicBlobUploadPreflightDrain(
             request: request,
             context: context,
             admission: publicMutationRejectedDrainAdmission,
             policy: capability.jsonWriteBodyPolicy
         ) {
+            let contentTypes = request.headers[values: .contentType]
+            guard contentTypes.count <= 1 else {
+                throw PublicMutationFailure.invalidRequest
+            }
+            let requestedMIMEType = contentTypes.first?.split(separator: ";", maxSplits: 1).first.map(String.init)
+                ?? "application/octet-stream"
+            let mimeType = safePublicBlobMIMEType(requestedMIMEType)
+
+            // Narrow inbound-migration opt-in: allow an unrevoked full-access
+            // legacy Bearer session for a `deactivated` migrating account to
+            // upload blobs into its isolated migrating database. Normal active
+            // accounts and all OAuth/app-password callers follow the standard
+            // active-only path below.
+            if let inboundMigration,
+               let authHeader = request.headers[values: .authorization].first,
+               request.headers[values: .authorization].count == 1 {
+                let parts = authHeader.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+                if parts.count == 2, parts[0].lowercased() == "bearer", !parts[1].isEmpty,
+                   let migrationPrincipal = try? await inboundMigration.sessions.authorizeForMigration(
+                       accessJWT: String(parts[1]),
+                       requireFullAccess: true
+                   ),
+                   migrationPrincipal.status == .deactivated {
+                    guard let migrationDB = try await inboundMigration.accountDirectory
+                        .migrationAccountDatabase(did: migrationPrincipal.did) else {
+                        throw PublicMutationFailure.notFound
+                    }
+                    guard let admission = capability.publicBlobSpoolAdmission,
+                          let lease = admission.reserve(
+                              accountDID: migrationPrincipal.did,
+                              maximumBytes: maximumBytes
+                          ) else {
+                        throw PublicMutationFailure.unavailable
+                    }
+                    return (
+                        migrationDB as any StreamingBlobStore,
+                        mimeType,
+                        lease,
+                        migrationPrincipal.did,
+                        true
+                    )
+                }
+            }
+
             let principal = try await authorizedPublicMutationPrincipal(
                 request: request,
                 path: "/xrpc/" + SwanPublicWire.ComAtprotoRepoUploadBlob.typeIdentifier,
@@ -96,27 +149,6 @@ private struct PublicMutationHandlers {
             } catch {
                 throw PublicMutationFailure.unavailable
             }
-            let contentTypes = request.headers[values: .contentType]
-            guard contentTypes.count <= 1 else {
-                throw PublicMutationFailure.invalidRequest
-            }
-            let requestedMIMEType = contentTypes.first?.split(separator: ";", maxSplits: 1).first.map(String.init)
-                ?? "application/octet-stream"
-            let mimeType = safePublicBlobMIMEType(requestedMIMEType)
-            // `assertBlob({mime: encoding})` — `repo/uploadBlob.ts:16`. Upstream
-            // reads the mime from the Content-Type HEADER, never the body, and
-            // so does this.
-            //
-            // The SANITIZED value is what is checked, not the raw header. That
-            // is deliberate and it is the fail-closed direction: a malformed
-            // header collapses to `application/octet-stream`, which is also what
-            // gets recorded on the blob, so the grant is evaluated against the
-            // mime the account will actually be storing. Checking the raw header
-            // instead would let a client name `image/png`, be admitted by a
-            // `blob:image/*` grant, and still store an octet-stream. It also
-            // guarantees a concrete `type/subtype`, which `BlobPermission.matches`
-            // requires before anything — not even `*/*` matches a non-concrete
-            // request mime (`mime.test.ts:73-74`).
             try enforcingScope(
                 route: "/xrpc/" + SwanPublicWire.ComAtprotoRepoUploadBlob.typeIdentifier,
                 logger: context.logger,
@@ -131,7 +163,7 @@ private struct PublicMutationHandlers {
                   ) else {
                 throw PublicMutationFailure.unavailable
             }
-            return (blobStore, mimeType, lease, subject)
+            return (blobStore, mimeType, lease, subject, false)
         }
         defer { lease.release() }
         let counter = PublicBlobUploadCounter()
@@ -140,11 +172,6 @@ private struct PublicMutationHandlers {
             policy: capability.jsonWriteBodyPolicy,
             termination: context.jsonWriteBodyTermination
         ) {
-            // `uploadBlob` carries no namespace intent, so this one route also
-            // receives every blob destined for a permissioned space. Staging
-            // is what keeps those bytes out of the anonymous
-            // `com.atproto.sync.getBlob` namespace until a commit says where
-            // they belong; the commit that references them promotes them.
             try await blobStore.putStreaming(
                 namespace: .staged,
                 mimeType: mimeType,
@@ -173,43 +200,26 @@ private struct PublicMutationHandlers {
                 }
             }
         }
-        // The lifecycle state that authorized this request is up to 256 MiB
-        // and one full body deadline stale by the time the blob is adopted.
-        // Re-resolve before reporting a usable blob, so a deactivation that
-        // landed mid-stream is not answered with success.
-        //
-        // The adopted bytes are deliberately left in place rather than
-        // removed. `blob_namespace_references` carries one row per
-        // `(cid, namespace_kind, space_uri)` with no reference count
-        // (`Sources/SwanSQLite/SwanSQLite.swift:1041-1050`) and adoption is
-        // `ON CONFLICT DO NOTHING` (`:7564-7572`), so `remove` cannot tell a
-        // blob this request created from one an already-published record
-        // shares by content address. Reclaiming here would destroy the latter.
-        // Recorded in the L4 lane report as a maintainer decision.
-        //
-        // Merge note (2026-08-13): the blob lane's staged namespace changes
-        // what "left in place" costs, without weakening the argument above.
-        // The upload now lands on a `staged` edge rather than a `public` one,
-        // and staged edges that no record promotes are reclaimed by that
-        // lane's sweep — so the bytes this guard abandons are collected
-        // rather than retained indefinitely, and they were never anonymously
-        // fetchable while they sat here. The reference-count reasoning is
-        // still why `remove` is not called; its deferred cost is now bounded
-        // by the sweep instead of being permanent.
-        guard let adopted = try await capability.directory
-            .publicRepositoryMutationTarget(selector: subject),
-            adopted.did == subject,
-            adopted.status == .active else {
-            throw PublicMutationFailure.notFound
-        }
-        do {
-            // Re-fence identity admission at adoption: a suspension or grace
-            // expiry that landed mid-stream must not be answered with success.
-            try await capability.requireWriteAdmission(accountDID: subject, now: Date())
-        } catch let failure as PublicMutationFailure {
-            throw failure
-        } catch {
-            throw PublicMutationFailure.unavailable
+        if isDeactivatedMigration {
+            guard let inboundMigration,
+                  let rechecked = try await inboundMigration.controlStore.account(did: subject),
+                  rechecked.status == .deactivated || rechecked.status == .active else {
+                throw PublicMutationFailure.notFound
+            }
+        } else {
+            guard let adopted = try await capability.directory
+                .publicRepositoryMutationTarget(selector: subject),
+                adopted.did == subject,
+                adopted.status == .active else {
+                throw PublicMutationFailure.notFound
+            }
+            do {
+                try await capability.requireWriteAdmission(accountDID: subject, now: Date())
+            } catch let failure as PublicMutationFailure {
+                throw failure
+            } catch {
+                throw PublicMutationFailure.unavailable
+            }
         }
         guard case .staged = reference.namespace else {
             throw PublicMutationFailure.unavailable
@@ -586,9 +596,13 @@ let maximumPublicBlobTransferBytes = 256 * 1024 * 1024
 func registerPublicRepositoryMutationEndpoints(
     on router: Router<BasicRequestContext>,
     capability: SwanPublicRepositoryMutationCapability,
-    servedMethods: Set<String>
+    servedMethods: Set<String>,
+    inboundMigration: SwanInboundMigrationXRPCServer? = nil
 ) {
-    let handlers = PublicMutationHandlers(capability: capability)
+    let handlers = PublicMutationHandlers(
+        capability: capability,
+        inboundMigration: inboundMigration
+    )
     let putNSID = SwanPublicWire.ComAtprotoRepoPutRecord.typeIdentifier
     let createNSID = SwanPublicWire.ComAtprotoRepoCreateRecord.typeIdentifier
     let applyNSID = SwanPublicWire.ComAtprotoRepoApplyWrites.typeIdentifier

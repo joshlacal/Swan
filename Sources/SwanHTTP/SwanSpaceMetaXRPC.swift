@@ -34,8 +34,48 @@ private struct AuthenticatedExportSpaceMetaHandler {
 
 private struct AuthenticatedImportSpaceMetaHandler {
     let capability: SwanAuthenticatedSimpleSpaceLifecycleCapability
+    let inboundMigration: SwanInboundMigrationXRPCServer?
 
     func handle(_ bytes: Data, request: Request) async throws {
+        // When inbound PDS migration is enabled, PDS MOOver Spaces beta sends
+        // `importSpaceMeta` with the migrating account's full-access legacy
+        // Bearer session while the account is still `deactivated`.
+        if let inboundMigration,
+           let authHeader = request.headers[values: .authorization].first,
+           request.headers[values: .authorization].count == 1 {
+            let parts = authHeader.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2, parts[0].lowercased() == "bearer", !parts[1].isEmpty {
+                let principal: DurableLegacySessionService.MigrationSessionPrincipal
+                do {
+                    principal = try await inboundMigration.sessions.authorizeForMigration(
+                        accessJWT: String(parts[1]),
+                        requireFullAccess: true
+                    )
+                } catch {
+                    throw AuthenticatedSimpleSpaceLifecycleFailure.denied
+                }
+                let archive: SpaceMetaArchive
+                do {
+                    archive = try SpaceMetaSTARCodec.decode(bytes)
+                } catch SpacePolicyError.unsupportedPolicy {
+                    throw AuthenticatedSimpleSpaceLifecycleFailure.unsupportedPolicy
+                } catch {
+                    throw AuthenticatedSimpleSpaceLifecycleFailure.invalidSpaceMeta
+                }
+                guard principal.did == archive.space.authority else {
+                    throw AuthenticatedSimpleSpaceLifecycleFailure.notAuthorized
+                }
+                do {
+                    try await inboundMigration.accountDirectory.importSpaceMetaForMigration(
+                        archive,
+                        subjectDID: principal.did
+                    )
+                    return
+                } catch {
+                    throw lifecycleFailure(for: error)
+                }
+            }
+        }
         let authorization = try await lifecycleAuthorization(
             capability.authorizer,
             request: request,
@@ -69,7 +109,8 @@ private func requireSpaceOwner(_ authorization: AuthorizationContext, space: Spa
 
 func registerAuthenticatedSpaceMetaEndpoints(
     on router: Router<BasicRequestContext>,
-    capability: SwanAuthenticatedSimpleSpaceLifecycleCapability
+    capability: SwanAuthenticatedSimpleSpaceLifecycleCapability,
+    inboundMigration: SwanInboundMigrationXRPCServer? = nil
 ) {
     let export = AuthenticatedExportSpaceMetaHandler(capability: capability)
     let exportPath: RouterPath = "/xrpc/com.atproto.space.exportSpaceMeta"
@@ -94,7 +135,10 @@ func registerAuthenticatedSpaceMetaEndpoints(
     }
     registerSimpleSpaceWrongMethods(on: router, path: exportPath, liveMethod: .get)
 
-    let importer = AuthenticatedImportSpaceMetaHandler(capability: capability)
+    let importer = AuthenticatedImportSpaceMetaHandler(
+        capability: capability,
+        inboundMigration: inboundMigration
+    )
     let importPath: RouterPath = "/xrpc/com.atproto.space.importSpaceMeta"
     router.post(importPath) { request, context async -> Response in
         guard SpaceImportBody.acceptsHeaders(request) else {

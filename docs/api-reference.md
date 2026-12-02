@@ -19,7 +19,7 @@ All XRPC endpoints are mounted under `/xrpc/`. Responses use JSON encoding with 
 - **Method**: `GET`
 - **Authentication**: None
 - **Parameters**: None
-- **Returns**: JSON object containing `did` (service DID, e.g. `did:web:example.com`), `availableUserDomains` (array of supported domain suffixes), `inviteCodeRequired` (boolean, always `false` in standard Swan builds), and `swanProfile` (active permissioned profile ID, e.g. `permissioned-data-0016-2026-10-22`).
+- **Returns**: JSON object containing `did` (service DID, e.g. `did:web:example.com`), `availableUserDomains` (array of supported domain suffixes configured via `--available-user-domains`), `inviteCodeRequired` (boolean; `true` when signup policy is `inviteRequired` or when `--enable-inbound-migration` is enabled), and `swanProfile` (active permissioned profile ID, e.g. `permissioned-data-0016-2026-10-22`).
 
 #### `community.lexicon.service.describe`
 - **Method**: `GET`
@@ -204,9 +204,55 @@ instead; see the account portal REST API section.
 
 #### `com.atproto.server.createAccount`
 - **Method**: `POST`
-- **Authentication**: None (governed by signup policy: open, invite, or closed; admits optional Turnstile token, invite code, or email proof).
-- **Request Body**: JSON object `{ "handle": "...", "password": "...", "email": "...", "inviteCode": "...", "turnstileToken": "..." }`.
-- **Returns**: JSON object `{ "did": "did:...", "handle": "...", "accessJwt": "", "refreshJwt": "" }`.
+- **Authentication**: None for standard signup (governed by signup policy: `closed`, `inviteRequired`, or `openProtected`), or `Authorization: Bearer <service-auth-jwt>` for **inbound PDS migration** when `--enable-inbound-migration` is enabled.
+- **Request Body**: JSON object `{ "handle": "...", "password": "...", "email": "...", "inviteCode": "...", "did": "did:...", "turnstileToken": "..." }`.
+- **Standard Signup Returns**: JSON object `{ "did": "did:...", "handle": "...", "accessJwt": "", "refreshJwt": "" }`.
+- **Inbound Migration (`did` + Bearer service-auth JWT)**: Requires `--enable-inbound-migration` and a valid invite code (even when `--signup-policy closed`). Cryptographically verifies the caller's service-auth JWT (`iss == did`, `aud == <server DID>`, `lxm == "com.atproto.server.createAccount"`, single-use `jti`) against the existing DID's resolved `#atproto` verification method, creates the account in `.deactivated` state, provisions fresh Swan signing, rotation, and `#atproto_kem` keys, and returns `{ "did": "did:...", "handle": "...", "accessJwt": "...", "refreshJwt": "..." }`.
+
+---
+
+### Inbound PDS migration (`--enable-inbound-migration`)
+
+When `swan serve` is started with `--enable-inbound-migration` (which requires `--enable-legacy-sessions`, an invite HMAC secret, and an account KEK), Swan mounts the exact AT Protocol inbound migration XRPC surface used by tools such as PDS MOOver (`pdsmoover.com/moover`), while keeping all other routes closed unless explicitly enabled.
+
+Migrating accounts start in `.deactivated` state. Public reads (`getRecord`, `describeRepo`, `sync.getRepo`, `sync.getBlob`), public write mutations (`createRecord`, `putRecord`, `deleteRecord`, `applyWrites`), `getServiceAuth`, app passwords, and OAuth remain denied until `activateAccount` succeeds. During migration, full-access account-password Bearer sessions for a `.deactivated` account are admitted only on `createSession`, `refreshSession`, `getSession`, `checkAccountStatus`, `importRepo`, `listMissingBlobs`, `uploadBlob`, `putPreferences`, `getPreferences`, `getRecommendedDidCredentials`, `submitPlcOperation`, `activateAccount`, `com.atproto.space.importSpaceMeta`, and `com.atproto.space.importRepo`.
+
+Operators mint single-use or multi-use invite codes offline with `swan account create-invite` (and inspect them with `swan account list-invites`).
+
+#### `com.atproto.server.checkAccountStatus`
+- **Method**: `GET`
+- **Authentication**: Full-access Legacy Bearer JWT (`Authorization: Bearer <accessJwt>`).
+- **Returns**: JSON object `{ "activated": bool, "validDid": bool, "repoCommit": "<cid>", "repoRev": "<tid>", "repoBlocks": int, "indexedRecords": int, "privateStateValues": int, "expectedBlobs": int, "importedBlobs": int }`.
+
+#### `com.atproto.repo.importRepo`
+- **Method**: `POST`
+- **Authentication**: Full-access Legacy Bearer JWT (account may be `.deactivated`).
+- **Request Body**: CAR v1 binary stream (`Content-Type: application/vnd.ipld.car`, bounded at 256 MiB / 500,000 blocks). Verifies the source commit DID and MST integrity, extracts referenced blob CIDs, re-signs a fresh monotonic commit with Swan's provisioned P-256 signing key, and commits atomically to the migrating account's isolated SQLite database without emitting firehose events.
+- **Returns**: 200 OK empty response.
+
+#### `com.atproto.repo.listMissingBlobs`
+- **Method**: `GET`
+- **Authentication**: Full-access Legacy Bearer JWT (account may be `.deactivated`).
+- **Parameters**: `limit` (integer 1–1000, default 500), `cursor` (optional exclusive CID cursor).
+- **Returns**: JSON object `{ "blobs": [ { "cid": "<cid>", "recordUri": "at://..." } ], "cursor": "<cid>" }` (omits `cursor` when no further missing blobs exist).
+
+#### `com.atproto.identity.getRecommendedDidCredentials`
+- **Method**: `GET`
+- **Authentication**: Full-access Legacy Bearer JWT (account may be `.deactivated`).
+- **Returns**: JSON object `{ "rotationKeys": ["did:key:..."], "alsoKnownAs": ["at://<handle>"], "verificationMethods": { "atproto": "did:key:...", "atproto_kem": "did:key:..." }, "services": { "atproto_pds": { "type": "AtprotoPersonalDataServer", "endpoint": "https://..." } } }`.
+
+#### `com.atproto.identity.submitPlcOperation`
+- **Method**: `POST`
+- **Authentication**: Full-access Legacy Bearer JWT (account may be `.deactivated`).
+- **Request Body**: JSON object `{ "operation": { ... } }` containing a signed `plc_operation` for the authenticated `did:plc:` account.
+- **Behavior**: Fetches and verifies the account's current live PLC audit log, validates that the submitted operation is properly chained (`prev`), validly signed by a current rotation key, includes Swan's rotation key, sets `verificationMethods.atproto` and `verificationMethods.atproto_kem` to Swan's provisioned keys, sets `services.atproto_pds.endpoint` to Swan's public origin, and sets `alsoKnownAs[0]` to `at://<handle>`, then forwards the signed operation to the configured PLC directory.
+- **Returns**: 200 OK empty response.
+
+#### `com.atproto.server.activateAccount`
+- **Method**: `POST`
+- **Authentication**: Full-access Legacy Bearer JWT (account may be `.deactivated` or already `.active` for idempotent retry).
+- **Behavior**: Verifies that the account's live DID document (`did:plc:` via verified audit log, or `did:web:` via SSRF-pinned HTTPS fetch) points `#atproto_pds` to Swan's public origin and matches Swan's provisioned `#atproto` signing key, and that the imported public repository is readable. Persists the verified migrated PLC audit chain (for `did:plc:`), promotes the account from `.deactivated` to `.active`, installs its public-read projection, and emits `#identity`, `#account` (`active: true`), and `#sync` firehose events.
+- **Returns**: 200 OK empty response.
 
 #### `com.atproto.server.requestPasswordReset`
 - **Method**: `POST`
@@ -265,11 +311,11 @@ Swan intentionally closes or does not implement several reference PDS XRPC endpo
 | NSID | Expected method | Public status | Canonical alternative in Swan |
 |---|---|---|---|
 | `com.atproto.server.deleteAccount` | `POST` | `404 Not Found` | Loopback management API (`POST /v1/accounts/delete`) or Account Portal (`POST /account/api/lifecycle/delete`). |
-| `com.atproto.server.createInviteCode` | `POST` | `404 Not Found` | Not implemented. Swan does not issue runtime invite codes. |
-| `com.atproto.server.getAccountInviteCodes` | `GET` | `404 Not Found` | Not implemented. |
+| `com.atproto.server.createInviteCode` | `POST` | `404 Not Found` | Not served over public XRPC. Mint invite codes offline with `swan account create-invite`. |
+| `com.atproto.server.getAccountInviteCodes` | `GET` | `404 Not Found` | Not served over public XRPC. Inspect invite codes offline with `swan account list-invites`. |
 | `com.atproto.server.reserveSigningKey` | `POST` | `404 Not Found` | Loopback management API (`POST /v1/accounts/plc/prepare`) or Account Portal. |
 | `com.atproto.identity.updateHandle` | `POST` | `404 Not Found` | Account Portal (`POST /account/api/identity/*`) or Loopback management API. |
-| `com.atproto.repo.listMissingBlobs` | `GET` | `404 Not Found` | Not implemented. |
+| `com.atproto.repo.listMissingBlobs` | `GET` | `404 Not Found` (default) | Served when `swan serve --enable-inbound-migration` is enabled; `404 Not Found` otherwise. |
 | `com.atproto.sync.getBlocks` | `GET` | `404 Not Found` | Use `com.atproto.sync.getRepo` for complete CAR exports. |
 | `com.atproto.sync.listBlobs` | `GET` | `404 Not Found` | Public sync listBlobs is not served; permissioned space sync provides `com.atproto.space.listBlobs`. |
 | `com.atproto.sync.listRepoOps` | `GET` | `404 Not Found` | Public sync listRepoOps is not served; permissioned space sync provides `com.atproto.space.listRepoOps`. |

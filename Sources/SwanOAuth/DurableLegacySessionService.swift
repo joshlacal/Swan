@@ -342,6 +342,190 @@ public actor DurableLegacySessionService {
         }
     }
 
+    // MARK: Inbound migration / deactivated-account full-access sessions
+
+    /// Account status paired with a full-access legacy session subject.
+    public struct MigrationSessionPrincipal: Sendable, Equatable {
+        public let did: String
+        public let status: AccountControlStatus
+        public let permissions: SwanScopePermissions
+
+        public init(
+            did: String,
+            status: AccountControlStatus,
+            permissions: SwanScopePermissions
+        ) {
+            self.did = did
+            self.status = status
+            self.permissions = permissions
+        }
+
+        public var isActive: Bool { status == .active }
+    }
+
+    /// Issues a full-access (`com.atproto.access`, `appPasswordID == nil`)
+    /// legacy session family for an account in `active` OR `deactivated`
+    /// status. Used strictly for inbound migration (`createAccount` and
+    /// deactivated password login in `createSession`). Refuses all other
+    /// account states (`takendown`, `suspended`, `deleting`, `deleted`).
+    public func issueForMigration(
+        did: String,
+        now: Date = Date()
+    ) async throws -> LegacySessionTokens {
+        guard let migrationStore = store as? any MigrationLegacySessionStore else {
+            throw SwanError.unavailable("migration legacy session store is unavailable")
+        }
+        let familyID = UUID().uuidString.lowercased()
+        let accessID = UUID().uuidString.lowercased()
+        let refreshID = UUID().uuidString.lowercased()
+        let accessExpiry = now.addingTimeInterval(LegacySessionJWT.accessLifetime)
+        let refreshExpiry = now.addingTimeInterval(LegacySessionJWT.refreshLifetime)
+
+        let access = try mint(
+            .access,
+            subject: did,
+            tokenID: accessID,
+            scope: .access,
+            now: now
+        )
+        let refresh = try mint(
+            .refresh,
+            subject: did,
+            tokenID: refreshID,
+            scope: .refresh,
+            now: now
+        )
+        try await migrationStore.createMigrationLegacySessionFamily(
+            familyID: familyID,
+            did: did,
+            accessDigest: digest(access, purpose: .accessToken),
+            accessExpiresAt: accessExpiry,
+            refreshDigest: digest(refresh, purpose: .refreshToken),
+            refreshExpiresAt: refreshExpiry,
+            now: now
+        )
+        return LegacySessionTokens(
+            accessJWT: access,
+            refreshJWT: refresh,
+            did: did,
+            expiresAt: accessExpiry
+        )
+    }
+
+    /// Authorizes an access JWT on the narrow migration surface.
+    ///
+    /// - For an `.active` account: accepts both account-password and
+    ///   app-password sessions (deriving live permissions exactly as
+    ///   `authorize`).
+    /// - For a `.deactivated` account: accepts ONLY an unrevoked full-access
+    ///   account-password session (`family.appPasswordID == nil`). Pre-deactivation
+    ///   revoked families remain rejected, and app passwords are never admitted
+    ///   on deactivated accounts.
+    public func authorizeForMigration(
+        accessJWT: String,
+        requireFullAccess: Bool = false,
+        now: Date = Date()
+    ) async throws -> MigrationSessionPrincipal {
+        _ = try LegacySessionJWT.verify(accessJWT, kind: .access, key: signingKey, now: now)
+        guard let family = try await store.legacyAccessSession(
+            digest: digest(accessJWT, purpose: .accessToken),
+            now: now
+        ) else {
+            throw SwanError.unauthorized("legacy session is not active")
+        }
+        let account = try await requireActiveOrDeactivatedAccount(did: family.did)
+        if account.status == .deactivated || requireFullAccess {
+            guard family.appPasswordID == nil else {
+                throw SwanError.unauthorized("full-access account session required")
+            }
+        }
+        let permissions = try await permissions(for: family)
+        return MigrationSessionPrincipal(
+            did: family.did,
+            status: account.status,
+            permissions: permissions
+        )
+    }
+
+    /// Rotates a refresh token, permitting unrevoked full-access families of a
+    /// `deactivated` account in addition to active accounts. Pre-deactivation
+    /// revoked families and app-password sessions on deactivated accounts
+    /// remain rejected.
+    public func refreshAllowingDeactivated(
+        refreshJWT: String,
+        now: Date = Date()
+    ) async throws -> (tokens: LegacySessionTokens, status: AccountControlStatus) {
+        _ = try LegacySessionJWT.verify(refreshJWT, kind: .refresh, key: signingKey, now: now)
+        let presented = digest(refreshJWT, purpose: .refreshToken)
+
+        switch try await store.legacyRefreshSession(digest: presented, now: now) {
+        case .rejected:
+            throw SwanError.unauthorized("legacy session is not active")
+        case let .reused(family):
+            try await store.revokeLegacySessionFamily(familyID: family.familyID, now: now)
+            throw SwanError.unauthorized("legacy session is not active")
+        case let .active(family):
+            let account = try await requireActiveOrDeactivatedAccount(did: family.did)
+            if account.status == .deactivated {
+                guard family.appPasswordID == nil else {
+                    throw SwanError.unauthorized("legacy session is not active")
+                }
+            } else {
+                try await requireIdentityAdmission(did: family.did, now: now)
+            }
+            _ = try await permissions(for: family)
+
+            let accessID = UUID().uuidString.lowercased()
+            let refreshID = UUID().uuidString.lowercased()
+            let accessExpiry = now.addingTimeInterval(LegacySessionJWT.accessLifetime)
+            let refreshExpiry = now.addingTimeInterval(LegacySessionJWT.refreshLifetime)
+            let access = try mint(
+                .access,
+                subject: family.did,
+                tokenID: accessID,
+                scope: family.appPasswordID == nil ? .access : .appPassword,
+                now: now
+            )
+            let replacement = try mint(
+                .refresh, subject: family.did, tokenID: refreshID, scope: .refresh, now: now
+            )
+            guard try await store.rotateLegacySession(
+                familyID: family.familyID,
+                consuming: presented,
+                accessDigest: digest(access, purpose: .accessToken),
+                accessExpiresAt: accessExpiry,
+                replacementRefreshDigest: digest(replacement, purpose: .refreshToken),
+                replacementRefreshExpiresAt: refreshExpiry,
+                now: now
+            ) else {
+                throw SwanError.unauthorized("legacy session is not active")
+            }
+            return (
+                LegacySessionTokens(
+                    accessJWT: access,
+                    refreshJWT: replacement,
+                    did: family.did,
+                    expiresAt: accessExpiry
+                ),
+                account.status
+            )
+        }
+    }
+
+    private func requireActiveOrDeactivatedAccount(did: String) async throws -> AccountControlAccount {
+        do {
+            guard let account = try await accountControlStore.account(did: did),
+                  account.status == .active || account.status == .deactivated else {
+                throw SwanError.unauthorized("legacy session account is not active")
+            }
+            return account
+        } catch let error as SwanError {
+            throw error
+        } catch {
+            throw SwanError.unavailable("legacy session account lifecycle is unavailable")
+        }
+    }
+
     /// The current authority of a session.
     ///
     /// An app-password session re-reads its credential row on EVERY call, so

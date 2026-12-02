@@ -394,7 +394,8 @@ private struct AuthenticatedMemberspaceListMembersHandler {
 
 func registerAuthenticatedSimpleSpaceLifecycleEndpoints(
     on router: Router<BasicRequestContext>,
-    capability: SwanAuthenticatedSimpleSpaceLifecycleCapability
+    capability: SwanAuthenticatedSimpleSpaceLifecycleCapability,
+    inboundMigration: SwanInboundMigrationXRPCServer? = nil
 ) {
     let create = AuthenticatedSpaceCreateHandler(capability: capability)
     registerSpaceLifecycleProcedure(
@@ -444,7 +445,11 @@ func registerAuthenticatedSimpleSpaceLifecycleEndpoints(
         return Response(status: .ok, headers: [.cacheControl: "no-store"])
     }
     registerMemberspaceListMembers(on: router, capability: capability)
-    registerAuthenticatedSpaceMetaEndpoints(on: router, capability: capability)
+    registerAuthenticatedSpaceMetaEndpoints(
+        on: router,
+        capability: capability,
+        inboundMigration: inboundMigration
+    )
 }
 
 private func registerSpaceLifecycleProcedure(

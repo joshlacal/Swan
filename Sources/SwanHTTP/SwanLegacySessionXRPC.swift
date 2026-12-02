@@ -105,8 +105,23 @@ public protocol SwanLegacySessionDirectory: Sendable {
     /// Handle, DID, or email → the DID of an account whose status authorizes it.
     /// `nil` for every failure, so no caller can distinguish them.
     func resolveLoginIdentifier(_ identifier: String) async throws -> String?
+    /// Handle or DID → the DID and status of an account in `active` or
+    /// `deactivated` status, used only when deactivated-account migration
+    /// sessions are explicitly enabled.
+    func resolveLoginIdentifierAllowingDeactivated(
+        _ identifier: String
+    ) async throws -> (did: String, status: AccountControlStatus)?
     /// The handle to echo back in the session response.
     func canonicalHandle(did: String) async throws -> String?
+}
+
+public extension SwanLegacySessionDirectory {
+    func resolveLoginIdentifierAllowingDeactivated(
+        _ identifier: String
+    ) async throws -> (did: String, status: AccountControlStatus)? {
+        guard let did = try await resolveLoginIdentifier(identifier) else { return nil }
+        return (did: did, status: .active)
+    }
 }
 
 public struct SwanLegacySessionXRPCServer: Sendable {
@@ -153,6 +168,12 @@ public struct SwanLegacySessionXRPCServer: Sendable {
     /// the difference between "no such handle" and "wrong password" is
     /// measurable. Swan already uses this technique for password recovery.
     private let minimumFailedLoginDuration: Duration
+    /// Opt-in flag set when inbound PDS migration is enabled: allows full-access
+    /// account-password sessions for `deactivated` accounts on `createSession`,
+    /// `refreshSession`, and `getSession` (returning `active: false, status: "deactivated"`).
+    /// App passwords remain active-only, and pre-deactivation revoked sessions
+    /// remain permanently rejected.
+    public let allowDeactivatedAccountSessions: Bool
 
     public init(
         sessions: DurableLegacySessionService,
@@ -162,7 +183,8 @@ public struct SwanLegacySessionXRPCServer: Sendable {
         directory: any SwanLegacySessionDirectory,
         loginClientIdentityPolicy: SwanLoginClientIdentityPolicy = .direct,
         serviceAuthIssuer: (any SwanProxyServiceTokenIssuing)? = nil,
-        minimumFailedLoginDuration: Duration = .milliseconds(350)
+        minimumFailedLoginDuration: Duration = .milliseconds(350),
+        allowDeactivatedAccountSessions: Bool = false
     ) {
         self.sessions = sessions
         self.credentials = credentials
@@ -172,6 +194,7 @@ public struct SwanLegacySessionXRPCServer: Sendable {
         self.loginClientIdentityPolicy = loginClientIdentityPolicy
         self.serviceAuthIssuer = serviceAuthIssuer
         self.minimumFailedLoginDuration = minimumFailedLoginDuration
+        self.allowDeactivatedAccountSessions = allowDeactivatedAccountSessions
     }
 
     /// Installs the four routes as EXACT paths.
@@ -196,7 +219,8 @@ public struct SwanLegacySessionXRPCServer: Sendable {
             serviceAuthIssuer: serviceAuthIssuer,
             resourceAuthorizer: resourceAuthorizer,
             requestBodyAdmission: requestBodyAdmission,
-            minimumFailedLoginDuration: minimumFailedLoginDuration
+            minimumFailedLoginDuration: minimumFailedLoginDuration,
+            allowDeactivatedAccountSessions: allowDeactivatedAccountSessions
         )
         router.post("/xrpc/\(ComAtprotoServerCreateSession.typeIdentifier)") {
             request, context async -> Response in
@@ -247,6 +271,7 @@ private struct Handlers: Sendable {
     let resourceAuthorizer: SwanOAuthResourceAuthorizer?
     let requestBodyAdmission: SwanRequestBodyAdmissionConfiguration
     let minimumFailedLoginDuration: Duration
+    let allowDeactivatedAccountSessions: Bool
 
     // MARK: createSession
 
@@ -298,26 +323,27 @@ private struct Handlers: Sendable {
             factorTokenShape =
                 input.authFactorToken == nil
                 ? "absent" : (presentedFactorToken == nil ? "empty" : "present")
-            let tokens = try await authenticate(
+            let authenticated = try await authenticate(
                 identifier: input.identifier,
                 password: input.password,
                 authFactorToken: presentedFactorToken,
                 sessionBinding: UUID().uuidString.lowercased()
             )
-            let handle = try await directory.canonicalHandle(did: tokens.did)
+            let handle = try await directory.canonicalHandle(did: authenticated.tokens.did)
+            let isActive = authenticated.status == .active
             return try json(
                 .ok,
                 ComAtprotoServerCreateSession.Output(
-                    accessJwt: tokens.accessJWT,
-                    refreshJwt: tokens.refreshJWT,
+                    accessJwt: authenticated.tokens.accessJWT,
+                    refreshJwt: authenticated.tokens.refreshJWT,
                     handle: try Handle(handleString: handle ?? ""),
-                    did: try DID(didString: tokens.did),
+                    did: try DID(didString: authenticated.tokens.did),
                     didDoc: nil,
                     email: nil,
                     emailConfirmed: nil,
                     emailAuthFactor: nil,
-                    active: true,
-                    status: nil
+                    active: isActive,
+                    status: isActive ? nil : authenticated.status.rawValue
                 )
             )
         } catch {
@@ -361,26 +387,32 @@ private struct Handlers: Sendable {
         password: String,
         authFactorToken: String? = nil,
         sessionBinding: String
-    ) async throws -> SwanOAuth.LegacySessionTokens {
+    ) async throws -> (tokens: SwanOAuth.LegacySessionTokens, status: AccountControlStatus) {
         let resolved: String?
+        let resolvedStatus: AccountControlStatus
         let handle: String?
         do {
-            resolved = try await directory.resolveLoginIdentifier(identifier)
-            if let resolved {
-                handle = try await directory.canonicalHandle(did: resolved)
+            if allowDeactivatedAccountSessions,
+               let candidate = try await directory.resolveLoginIdentifierAllowingDeactivated(identifier) {
+                resolved = candidate.did
+                resolvedStatus = candidate.status
+                handle = try await directory.canonicalHandle(did: candidate.did)
+            } else if let activeDID = try await directory.resolveLoginIdentifier(identifier) {
+                resolved = activeDID
+                resolvedStatus = .active
+                handle = try await directory.canonicalHandle(did: activeDID)
             } else {
+                resolved = nil
+                resolvedStatus = .active
                 handle = nil
             }
         } catch {
             throw SwanLegacySessionXRPCFailure.unavailable
         }
 
-        // 1. The account password. `authenticateForLogin` is already
-        //    enumeration-resistant, so it is handed the presented identifier
-        //    when nothing resolved rather than being skipped. The legacy
-        //    channel context binds the one-time authorization grant to this
-        //    issuance; the family insert consumes it in the same transaction
-        //    (Task 3 Finding 2 carry-forward).
+        // 1. The account password. `authenticateForLogin` (and its deactivated
+        //    migration counterpart) is enumeration-resistant, so it runs on
+        //    every attempt including unknown identifiers.
         let context = try AccountAuthorizationContext(
             channel: .legacy,
             sessionID: sessionBinding,
@@ -388,12 +420,20 @@ private struct Handlers: Sendable {
         )
         let outcome: AccountLoginAuthenticationOutcome
         do {
-            outcome = try await accounts.authenticateForLogin(
-                handle: handle ?? identifier,
-                password: password,
-                authFactorToken: authFactorToken,
-                authorizationContext: context
-            )
+            if allowDeactivatedAccountSessions, resolvedStatus == .deactivated, let handle {
+                outcome = try await accounts.authenticateForDeactivatedMigrationLogin(
+                    handle: handle,
+                    password: password,
+                    authFactorToken: authFactorToken
+                )
+            } else {
+                outcome = try await accounts.authenticateForLogin(
+                    handle: handle ?? identifier,
+                    password: password,
+                    authFactorToken: authFactorToken,
+                    authorizationContext: context
+                )
+            }
         } catch {
             // `AccountLoginAuthenticationError.unavailable` is infrastructure,
             // never a credential verdict.
@@ -412,40 +452,29 @@ private struct Handlers: Sendable {
 
         if case let .authenticated(success) = outcome, let resolved {
             if success.requiresFactor {
-                // The account password verified successfully, but the account
-                // has active authentication factors and no factor token was
-                // presented on this request. We signal `AuthFactorTokenRequired`
-                // so standard ATProto clients (such as bsky.app) know to prompt
-                // the user for their 2FA factor token.
-                //
-                // Enumeration defense:
-                // This branch is reachable only because password verification
-                // succeeded. A wrong password on a factor-enrolled account
-                // returns `.rejected`, which falls through to step 2 (app passwords)
-                // and ultimately returns opaque `AuthenticationRequired`. The
-                // endpoint therefore never acts as an existence-or-MFA oracle
-                // when probed with incorrect credentials.
-                //
-                // An invalid, expired, or wrong-purpose `authFactorToken` likewise
-                // returns `.rejected` from factor verification, keeping the opaque
-                // `AuthenticationRequired` response instead of this error.
                 throw LegacyLoginRejection(
                     stage: .authFactorTokenRequired,
                     failure: .authFactorTokenRequired
                 )
             }
-            // Full legacy authority, upstream's `AuthScope.Access`. The
-            // revision-bound grant created by the directory is consumed at
-            // family insertion.
-            return try await open(
+            if resolvedStatus == .deactivated {
+                do {
+                    let tokens = try await sessions.issueForMigration(did: resolved)
+                    return (tokens, .deactivated)
+                } catch {
+                    throw SwanLegacySessionXRPCFailure.unavailable
+                }
+            }
+            let tokens = try await open(
                 did: resolved,
                 appPassword: nil,
                 authorizationGrantDigest: success.authorizationGrantDigest,
                 authorizationContext: success.authorizationGrantDigest == nil ? nil : context
             )
+            return (tokens, .active)
         }
-        guard let resolved else {
-            throw LegacyLoginRejection(stage: .identifierUnresolved)
+        guard let resolved, resolvedStatus == .active else {
+            throw LegacyLoginRejection(stage: resolved == nil ? .identifierUnresolved : .noCredentialMatched)
         }
         let record: AppPasswordRecord?
         do {
@@ -454,15 +483,10 @@ private struct Handlers: Sendable {
             throw SwanLegacySessionXRPCFailure.unavailable
         }
         guard let record else {
-            // Step 1 already refused the account password, and no app password
-            // matches either. Which of the two the caller intended is not
-            // knowable here, so the stage names the last gate that ran.
             throw LegacyLoginRejection(stage: .noCredentialMatched)
         }
-        // An app-password session's authority is the live credential row: it
-        // is re-read on every use, so no revision-bound grant exists for this
-        // path. Issuance still fails when the credential is revoked or absent.
-        return try await open(did: resolved, appPassword: record)
+        let tokens = try await open(did: resolved, appPassword: record)
+        return (tokens, .active)
     }
 
     private func open(
@@ -490,12 +514,21 @@ private struct Handlers: Sendable {
             try await requireNoQuery(request, context: context)
             let presented = try bearerToken(request)
             let tokens: SwanOAuth.LegacySessionTokens
+            let status: AccountControlStatus
             do {
-                tokens = try await sessions.refresh(refreshJWT: presented)
+                if allowDeactivatedAccountSessions {
+                    let refreshed = try await sessions.refreshAllowingDeactivated(refreshJWT: presented)
+                    tokens = refreshed.tokens
+                    status = refreshed.status
+                } else {
+                    tokens = try await sessions.refresh(refreshJWT: presented)
+                    status = .active
+                }
             } catch {
                 throw SwanLegacySessionXRPCFailure.expiredToken
             }
             let handle = try await directory.canonicalHandle(did: tokens.did)
+            let isActive = status == .active
             return try json(
                 .ok,
                 ComAtprotoServerRefreshSession.Output(
@@ -504,8 +537,8 @@ private struct Handlers: Sendable {
                     handle: try Handle(handleString: handle ?? ""),
                     did: try DID(didString: tokens.did),
                     didDoc: nil,
-                    active: true,
-                    status: nil
+                    active: isActive,
+                    status: isActive ? nil : status.rawValue
                 )
             )
         } catch {
@@ -518,34 +551,48 @@ private struct Handlers: Sendable {
     func getSession(_ request: Request, context: SwanHTTPRequestContext) async -> Response {
         var isOAuthDPoP = false
         do {
-            let authorization = try await authorizeAccount(
-                request, fixedPath: "/xrpc/\(ComAtprotoServerGetSession.typeIdentifier)"
-            )
             let did: String
-            switch authorization {
-            case let .accountOAuth(subject, _):
-                did = subject
-                isOAuthDPoP = true
-            case let .accountLegacySession(subject, _):
-                did = subject
-            default:
-                throw SwanLegacySessionXRPCFailure.expiredToken
+            let accountStatus: AccountControlStatus
+            if allowDeactivatedAccountSessions, let bearer = try? bearerToken(request) {
+                let principal: DurableLegacySessionService.MigrationSessionPrincipal
+                do {
+                    principal = try await sessions.authorizeForMigration(
+                        accessJWT: bearer,
+                        requireFullAccess: false
+                    )
+                } catch {
+                    throw SwanLegacySessionXRPCFailure.expiredToken
+                }
+                did = principal.did
+                accountStatus = principal.status
+            } else {
+                let authorization = try await authorizeAccount(
+                    request, fixedPath: "/xrpc/\(ComAtprotoServerGetSession.typeIdentifier)"
+                )
+                switch authorization {
+                case let .accountOAuth(subject, _):
+                    did = subject
+                    isOAuthDPoP = true
+                case let .accountLegacySession(subject, _):
+                    did = subject
+                default:
+                    throw SwanLegacySessionXRPCFailure.expiredToken
+                }
+                accountStatus = .active
             }
             let handle = try await directory.canonicalHandle(did: did)
+            let isActive = accountStatus == .active
             let result = try json(
                 .ok,
                 ComAtprotoServerGetSession.Output(
                     handle: try Handle(handleString: handle ?? ""),
                     did: try DID(didString: did),
                     didDoc: nil,
-                    // Swan does not disclose the account's address to a bearer
-                    // credential. `transition:email` is the scope that would
-                    // govern it, and no preset grants it by default.
                     email: nil,
                     emailConfirmed: nil,
                     emailAuthFactor: nil,
-                    active: true,
-                    status: nil
+                    active: isActive,
+                    status: isActive ? nil : accountStatus.rawValue
                 )
             )
             guard isOAuthDPoP, let resourceAuthorizer else { return result }
@@ -888,6 +935,25 @@ public struct SwanDurableLegacySessionDirectory: SwanLegacySessionDirectory {
         }
         let account = try await store.account(canonicalHandle: handle)
         return account?.status.authorizesAccount == true ? account?.did : nil
+    }
+
+    public func resolveLoginIdentifierAllowingDeactivated(
+        _ identifier: String
+    ) async throws -> (did: String, status: AccountControlStatus)? {
+        let normalized = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let account: AccountControlAccount?
+        if let did = try? AccountIdentifiers.validateDID(normalized) {
+            account = try await store.account(did: did)
+        } else if let handle = try? AccountIdentifiers.canonicalHandle(normalized) {
+            account = try await store.account(canonicalHandle: handle)
+        } else {
+            account = nil
+        }
+        guard let account,
+              account.status == .active || account.status == .deactivated else {
+            return nil
+        }
+        return (did: account.did, status: account.status)
     }
 
     public func canonicalHandle(did: String) async throws -> String? {

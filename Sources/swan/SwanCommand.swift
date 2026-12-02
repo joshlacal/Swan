@@ -1061,6 +1061,7 @@ struct ServePermissionedRuntime {
         actorPreferencesXRPC: SwanActorPreferencesXRPCServer? = nil,
         accountPortalHTTP: SwanAccountPortalHTTP? = nil,
         accountLifecycleXRPC: SwanAccountLifecycleXRPCAdapter? = nil,
+        inboundMigrationXRPC: SwanInboundMigrationXRPCServer? = nil,
         didWebIdentityHTTP: SwanDidWebIdentityHTTP? = nil,
         xrpcPipethrough: SwanXRPCPipethroughServer? = nil,
         loginClientIdentityPolicy: SwanLoginClientIdentityPolicy = .direct,
@@ -1103,6 +1104,7 @@ struct ServePermissionedRuntime {
             accountDeletionXRPC: accountDeletionXRPC,
             accountPortalHTTP: accountPortalHTTP,
             accountLifecycleXRPC: accountLifecycleXRPC,
+            inboundMigrationXRPC: inboundMigrationXRPC,
             didWebIdentityHTTP: didWebIdentityHTTP,
             actorPreferencesXRPC: actorPreferencesXRPC,
             xrpcPipethrough: xrpcPipethrough,
@@ -2281,6 +2283,54 @@ extension SwanCommand {
         var signupAccountKeyDirectory: String?
 
         @Option(
+            name: .customLong("available-user-domains"),
+            help: "User handle domain suffix(es) advertised by describeServer (repeatable or comma-separated, e.g. .swan.place)"
+        )
+        var availableUserDomains: [String] = []
+
+        @Flag(
+            name: .customLong("enable-inbound-migration"),
+            help: "Enable invite-gated AT Protocol / PDS MOOver inbound account migration (requires --enable-legacy-sessions)"
+        )
+        var enableInboundMigration = false
+
+        @Option(
+            name: .customLong("inbound-migration-secret-file"),
+            help: "Owner-only mounted 32-byte base64url invite HMAC secret for --enable-inbound-migration (falls back to --signup-secret-file)"
+        )
+        var inboundMigrationSecretFile: String?
+
+        @Option(
+            name: .customLong("inbound-migration-account-kek-file"),
+            help: "Owner-only mounted account-KEK file for provisioning migrating account keys (falls back to --signup-account-kek-file)"
+        )
+        var inboundMigrationAccountKEKFile: String?
+
+        @Option(
+            name: .customLong("inbound-migration-account-kek-id"),
+            help: "Active account-KEK identifier for --enable-inbound-migration (default: primary)"
+        )
+        var inboundMigrationAccountKEKID: String?
+
+        @Option(
+            name: .customLong("inbound-migration-account-key-directory"),
+            help: "Protected account key-envelope directory for --enable-inbound-migration; defaults to <data-directory>/keys"
+        )
+        var inboundMigrationAccountKeyDirectory: String?
+
+        @Option(
+            name: .customLong("inbound-migration-plc-origin"),
+            help: "PLC directory origin for inbound migration verification and submission (default: https://plc.directory)"
+        )
+        var inboundMigrationPLCOrigin: String?
+
+        @Flag(
+            name: .customLong("inbound-migration-plc-laboratory"),
+            help: "Permit a loopback HTTP PLC directory origin for inbound migration testing"
+        )
+        var inboundMigrationPLCLaboratory = false
+
+        @Option(
             name: .customLong("email-smtp-mode"),
             help: "Authenticated SMTP mode: startTLS, implicitTLS, or plaintextLab; omit to use the Mailpit laboratory default"
         )
@@ -3044,6 +3094,146 @@ extension SwanCommand {
             return policy
         }
 
+        /// Parses and normalizes `--available-user-domains` values into
+        /// canonical leading-dot lowercase suffixes (e.g. `.swan.place`) matching
+        /// AT Protocol `com.atproto.server.describeServer` and PDS MOOver handle
+        /// concatenation.
+        static func parseAvailableUserDomains(_ rawValues: [String]) throws -> [String] {
+            var seen = Set<String>()
+            var result: [String] = []
+            for rawEntry in rawValues {
+                for rawToken in rawEntry.split(separator: ",", omittingEmptySubsequences: false) {
+                    let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !trimmed.isEmpty else {
+                        throw ValidationError("--available-user-domains entries must not be empty")
+                    }
+                    let bare = trimmed.hasPrefix(".") ? String(trimmed.dropFirst()) : trimmed
+                    guard (try? AccountIdentifiers.canonicalHandle("check.\(bare)")) != nil,
+                          bare.contains(".") else {
+                        throw ValidationError("--available-user-domains contains an invalid domain: \(trimmed)")
+                    }
+                    let normalized = ".\(bare)"
+                    if seen.insert(normalized).inserted {
+                        result.append(normalized)
+                    }
+                }
+            }
+            return result
+        }
+
+        struct ValidatedInboundMigrationStartupMaterial: Sendable {
+            let inviteSecret: SignupSecret
+            let accountKeyConfiguration: AccountKeyEncryptionConfiguration
+            let keyDirectoryPath: String?
+            let plcConfiguration: PLCClientConfiguration
+        }
+
+        static func preflightInboundMigrationStartupMaterial(
+            enabled: Bool,
+            enableLegacySessions: Bool,
+            enablePublicRepositoryMutations: Bool,
+            secretFile: String?,
+            fallbackSignupSecretFile: String?,
+            kekFile: String?,
+            fallbackSignupKEKFile: String?,
+            fallbackPublicKEKFile: String? = nil,
+            kekID: String?,
+            fallbackSignupKEKID: String?,
+            fallbackPublicKEKID: String? = nil,
+            keyDirectory: String?,
+            fallbackSignupKeyDirectory: String?,
+            fallbackPublicKeyDirectory: String? = nil,
+            plcOrigin: String?,
+            plcLaboratory: Bool
+        ) throws -> ValidatedInboundMigrationStartupMaterial? {
+            if !enabled {
+                guard secretFile == nil,
+                      kekFile == nil,
+                      kekID == nil,
+                      keyDirectory == nil,
+                      plcOrigin == nil,
+                      !plcLaboratory else {
+                    throw ValidationError(
+                        "inbound migration options require --enable-inbound-migration"
+                    )
+                }
+                return nil
+            }
+            guard enableLegacySessions else {
+                throw ValidationError(
+                    "--enable-inbound-migration requires --enable-legacy-sessions"
+                )
+            }
+            guard enablePublicRepositoryMutations else {
+                throw ValidationError(
+                    "--enable-inbound-migration requires --enable-public-repository-mutations"
+                )
+            }
+            guard let resolvedSecretPath = secretFile ?? fallbackSignupSecretFile,
+                  !resolvedSecretPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ValidationError(
+                    "--enable-inbound-migration requires an owner-only --inbound-migration-secret-file (or --signup-secret-file)"
+                )
+            }
+            let inviteSecret: SignupSecret
+            do {
+                inviteSecret = try SignupSecret(
+                    AccountProvisioningSecrets.requiredMounted32ByteSecret(
+                        secretFile: URL(fileURLWithPath: resolvedSecretPath)
+                    )
+                )
+            } catch {
+                throw ValidationError("--inbound-migration-secret-file is unavailable")
+            }
+
+            guard let resolvedKEKPath = kekFile ?? fallbackSignupKEKFile ?? fallbackPublicKEKFile,
+                  !resolvedKEKPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ValidationError(
+                    "--enable-inbound-migration requires an owner-only --inbound-migration-account-kek-file (or --signup-account-kek-file / --public-account-kek-file)"
+                )
+            }
+            let resolvedKEKID = kekID ?? fallbackSignupKEKID ?? fallbackPublicKEKID ?? "primary"
+            let keyConfiguration: AccountKeyEncryptionConfiguration
+            do {
+                keyConfiguration = try AccountProvisioningSecrets.requiredMountedAccountKeyConfiguration(
+                    activeKeyID: resolvedKEKID,
+                    secretFile: URL(fileURLWithPath: resolvedKEKPath)
+                )
+            } catch {
+                throw ValidationError("--inbound-migration-account-kek-file is unavailable")
+            }
+
+            let plcConfig: PLCClientConfiguration
+            do {
+                if let plcOrigin {
+                    guard let originURL = URL(string: plcOrigin) else {
+                        throw ValidationError("--inbound-migration-plc-origin must be a valid URL")
+                    }
+                    if plcLaboratory {
+                        plcConfig = try .laboratory(origin: originURL)
+                    } else {
+                        plcConfig = try .production(origin: originURL)
+                    }
+                } else {
+                    guard !plcLaboratory else {
+                        throw ValidationError("--inbound-migration-plc-laboratory requires --inbound-migration-plc-origin")
+                    }
+                    plcConfig = try .production()
+                }
+            } catch let error as ValidationError {
+                throw error
+            } catch {
+                throw ValidationError("--inbound-migration-plc-origin is invalid")
+            }
+
+            return ValidatedInboundMigrationStartupMaterial(
+                inviteSecret: inviteSecret,
+                accountKeyConfiguration: keyConfiguration,
+                keyDirectoryPath: keyDirectory ?? fallbackSignupKeyDirectory ?? fallbackPublicKeyDirectory,
+                plcConfiguration: plcConfig
+            )
+        }
+
         /// Resolves `--account-portal-directory` to the container default when
         /// omitted, and validates an explicit override as an existing
         /// directory. The default is deliberately not probed: the container
@@ -3576,6 +3766,25 @@ extension SwanCommand {
                     )
                 }
             }
+            let parsedAvailableUserDomains = try Self.parseAvailableUserDomains(availableUserDomains)
+            let inboundMigrationStartupMaterial = try Self.preflightInboundMigrationStartupMaterial(
+                enabled: enableInboundMigration,
+                enableLegacySessions: enableLegacySessions,
+                enablePublicRepositoryMutations: enablePublicRepositoryMutations,
+                secretFile: inboundMigrationSecretFile,
+                fallbackSignupSecretFile: signupSecretFile,
+                kekFile: inboundMigrationAccountKEKFile,
+                fallbackSignupKEKFile: signupAccountKEKFile,
+                fallbackPublicKEKFile: publicAccountKEKFile,
+                kekID: inboundMigrationAccountKEKID,
+                fallbackSignupKEKID: signupAccountKEKID,
+                fallbackPublicKEKID: publicAccountKEKID,
+                keyDirectory: inboundMigrationAccountKeyDirectory,
+                fallbackSignupKeyDirectory: signupAccountKeyDirectory,
+                fallbackPublicKeyDirectory: publicAccountKeyDirectory,
+                plcOrigin: inboundMigrationPLCOrigin,
+                plcLaboratory: inboundMigrationPLCLaboratory
+            )
             guard !enableManagementPLCProvisioning || managementPort != nil else {
                 throw ValidationError("--enable-management-plc-provisioning requires --management-port")
             }
@@ -3756,7 +3965,8 @@ extension SwanCommand {
                     dataDirectory: dataURL,
                     controlStore: controlDatabase,
                     oplogRetention: spaceOplogRetention,
-                    publicIdentityVerifier: SwanPublicPLCGenesisVerifier()
+                    publicIdentityVerifier: SwanPublicPLCGenesisVerifier(),
+                    preopenMigratingAccounts: enableInboundMigration
                 )
                 preopenedAccountDirectory = directory
                 // The lifecycle emitter is constructed unconditionally: the
@@ -4444,7 +4654,8 @@ extension SwanCommand {
                             accounts: accountProgramAccounts,
                             directory: SwanDurableLegacySessionDirectory(store: controlDatabase),
                             loginClientIdentityPolicy: loginClientIdentityPolicy,
-                            serviceAuthIssuer: legacySessionServiceAuthIssuer
+                            serviceAuthIssuer: legacySessionServiceAuthIssuer,
+                            allowDeactivatedAccountSessions: enableInboundMigration
                         )
                     } catch let error as ValidationError {
                         throw error
@@ -4604,6 +4815,74 @@ extension SwanCommand {
                     accountLifecycleXRPC = nil
                     signupEmailOutboxService = nil
                 }
+                let inboundMigrationXRPC: SwanInboundMigrationXRPCServer?
+                if let inboundMaterial = inboundMigrationStartupMaterial {
+                    do {
+                        guard let legacySessionXRPC else {
+                            throw ValidationError(
+                                "--enable-inbound-migration requires --enable-legacy-sessions"
+                            )
+                        }
+                        let keyDirectory = inboundMaterial.keyDirectoryPath.map {
+                            URL(fileURLWithPath: $0)
+                        } ?? dataURL.appending(path: "keys")
+                        let keyStore = try withExistingOwnerOnlyKeyDirectory(keyDirectory) {
+                            descriptor in
+                            try FileAccountKeyStore(
+                                existingRootDirectoryDescriptor: descriptor,
+                                configuration: inboundMaterial.accountKeyConfiguration
+                            )
+                        }
+                        let fetchPolicy = try OAuthRemoteFetchPolicy(
+                            allowLocalhostDevelopment: inboundMigrationPLCLaboratory
+                        )
+                        let remoteDocuments = OAuthRemoteDocumentFetcher(
+                            policy: fetchPolicy,
+                            transport: try NIOPeerPinnedOAuthDocumentTransport(
+                                maximumTransportTimeout: fetchPolicy.timeout
+                            )
+                        )
+                        let didWebFetcher = try SwanPeerPinnedDIDDocumentFetcher(
+                            documents: remoteDocuments,
+                            plcOrigin: inboundMaterial.plcConfiguration.origin
+                        )
+                        let plcClient = PLCDirectoryClient(
+                            configuration: inboundMaterial.plcConfiguration,
+                            transport: try URLSessionPLCTransport()
+                        )
+                        let migrationOAuthAuthorizer = try SwanOAuthResourceAuthorizer(
+                            publicURL: baseURL,
+                            runtime: oauthRuntime,
+                            accountControlStore: controlDatabase,
+                            legacySessions: legacySessionXRPC.sessions
+                        )
+                        inboundMigrationXRPC = try SwanInboundMigrationXRPCServer(
+                            serviceDID: SwanServiceIdentity(publicURL: baseURL).did,
+                            publicURL: baseURL,
+                            availableUserDomains: parsedAvailableUserDomains,
+                            dataDirectory: dataURL,
+                            controlStore: controlDatabase,
+                            accountDirectory: directory,
+                            keyStore: keyStore,
+                            keyProvisioner: AccountKeyProvisioner(keyStore: keyStore),
+                            passwordHasher: try LibsodiumArgon2idHasher(),
+                            sessions: legacySessionXRPC.sessions,
+                            inviteService: SignupInviteService(secret: inboundMaterial.inviteSecret),
+                            plcClient: plcClient,
+                            didWebFetcher: didWebFetcher,
+                            lifecycleEmitter: lifecycleEmitter,
+                            loginClientIdentityPolicy: loginClientIdentityPolicy,
+                            oauthAuthorizer: migrationOAuthAuthorizer
+                        )
+                    } catch let error as ValidationError {
+                        throw error
+                    } catch {
+                        throw ValidationError("inbound migration runtime is unavailable")
+                    }
+                } else {
+                    inboundMigrationXRPC = nil
+                }
+
                 // Composed unconditionally, and deliberately not behind a
                 // flag. Preferences are PDS-owned state that the AppView does
                 // not store, so a nil capability here would leave the routes
@@ -5181,7 +5460,8 @@ extension SwanCommand {
                         // derived as `policy == .inviteRequired` and is never
                         // set independently. The same parsed policy drives the
                         // portal advertisement.
-                        inviteCodeRequired: resolvedSignupPolicy == .inviteRequired,
+                        inviteCodeRequired: resolvedSignupPolicy == .inviteRequired || enableInboundMigration,
+                        availableUserDomains: parsedAvailableUserDomains,
                         publicRouteSurface: publicRouteSurface
                     ),
                     oauthRuntime: oauthRuntime,
@@ -5198,6 +5478,7 @@ extension SwanCommand {
                     actorPreferencesXRPC: actorPreferencesXRPC,
                     accountPortalHTTP: accountPortalHTTP,
                     accountLifecycleXRPC: accountLifecycleXRPC,
+                    inboundMigrationXRPC: inboundMigrationXRPC,
                     didWebIdentityHTTP: didWebIdentityHTTP,
                     xrpcPipethrough: xrpcPipethrough,
                     loginClientIdentityPolicy: loginClientIdentityPolicy,
@@ -5427,8 +5708,141 @@ extension SwanCommand {
                 InstallLocal.self, PreparePLC.self, ActivatePLC.self, RotatePLC.self, Show.self,
                 RecoveryCommitKey.self, KEMMethod.self, Deactivate.self, Reactivate.self, DeclareExport.self,
                 Delete.self, AdoptRecreatedSpace.self, SpacePolicyReport.self,
+                CreateInvite.self, ListInvites.self,
             ]
         )
+
+        /// Mints a one-time signup / inbound-migration invite code and persists
+        /// only its keyed HMAC digest in `control.sqlite`. The raw code is
+        /// printed once to stdout and is never stored at rest.
+        struct CreateInvite: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(
+                commandName: "create-invite",
+                abstract: "Mint a one-time invite code for signup or inbound PDS migration"
+            )
+
+            @Option(name: .long, help: "Swan data directory containing control.sqlite")
+            var dataDirectory: String
+
+            @Option(name: .customLong("signup-secret-file"), help: "Owner-only mounted 32-byte base64url invite HMAC secret file")
+            var signupSecretFile: String
+
+            @Option(name: .long, help: "Mounted operator-secret file; never accepted as a literal argument")
+            var operatorSecretFile: String?
+
+            @Option(name: .customLong("expires-in-hours"), help: "Invite validity window in hours (default: 168; omit with --no-expiry)")
+            var expiresInHours: Int = 168
+
+            @Flag(name: .customLong("no-expiry"), help: "Issue an invite code without an expiration timestamp")
+            var noExpiry = false
+
+            private struct Output: Encodable {
+                let code: String
+                let issuedAt: String
+                let expiresAt: String?
+            }
+
+            func run() async throws {
+                _ = try AccountCommandSupport.authorization(secretFilePath: operatorSecretFile)
+                guard noExpiry || (1 ... 8_760).contains(expiresInHours) else {
+                    throw ValidationError("--expires-in-hours must be between 1 and 8760")
+                }
+                let secret: SignupSecret
+                do {
+                    secret = try SignupSecret(
+                        AccountProvisioningSecrets.requiredMounted32ByteSecret(
+                            secretFile: URL(fileURLWithPath: signupSecretFile)
+                        )
+                    )
+                } catch {
+                    throw ValidationError("--signup-secret-file is unavailable")
+                }
+                let now = Date()
+                let expiresAt: Date? = noExpiry ? nil : now.addingTimeInterval(TimeInterval(expiresInHours * 3_600))
+                let service = SignupInviteService(secret: secret)
+                let issued = try service.generate(expiresAt: expiresAt)
+                let invite = try SignupInvite(
+                    digest: issued.digest,
+                    issuedAt: now,
+                    expiresAt: issued.expiresAt
+                )
+                let root = URL(fileURLWithPath: dataDirectory)
+                let control = try await SQLiteControlDatabase(dataDirectory: root)
+                do {
+                    try await control.persistInvite(invite)
+                    try await control.close()
+                } catch {
+                    try? await control.close()
+                    throw AccountCommandSupport.validationError(for: error)
+                }
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                try AccountCommandSupport.write(Output(
+                    code: issued.code,
+                    issuedAt: formatter.string(from: now),
+                    expiresAt: issued.expiresAt.map { formatter.string(from: $0) }
+                ))
+            }
+        }
+
+        /// Lists invite metadata from `control.sqlite` (digests redacted to
+        /// short prefixes; raw codes are never persisted).
+        struct ListInvites: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(
+                commandName: "list-invites",
+                abstract: "List issued invite codes and redemption state (digests redacted)"
+            )
+
+            @Option(name: .long, help: "Swan data directory containing control.sqlite")
+            var dataDirectory: String
+
+            @Option(name: .long, help: "Mounted operator-secret file; never accepted as a literal argument")
+            var operatorSecretFile: String?
+
+            @Option(name: .long, help: "Maximum invite records to display (1..1000, default: 50)")
+            var limit: Int = 50
+
+            private struct Entry: Encodable {
+                let digestPrefix: String
+                let issuedAt: String
+                let expiresAt: String?
+                let redeemedAt: String?
+                let redemptionAccountDID: String?
+            }
+
+            private struct Output: Encodable {
+                let invites: [Entry]
+            }
+
+            func run() async throws {
+                _ = try AccountCommandSupport.authorization(secretFilePath: operatorSecretFile)
+                guard (1 ... 1_000).contains(limit) else {
+                    throw ValidationError("--limit must be between 1 and 1000")
+                }
+                let root = URL(fileURLWithPath: dataDirectory)
+                let control = try await SQLiteControlDatabase(dataDirectory: root)
+                let invites: [SignupInvite]
+                do {
+                    invites = try await control.listInvites(limit: limit)
+                    try await control.close()
+                } catch {
+                    try? await control.close()
+                    throw AccountCommandSupport.validationError(for: error)
+                }
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                let entries = invites.map { invite in
+                    Entry(
+                        digestPrefix: String(invite.digest.map { String(format: "%02x", $0) }.joined().prefix(12)),
+                        issuedAt: formatter.string(from: invite.issuedAt),
+                        expiresAt: invite.expiresAt.map { formatter.string(from: $0) },
+                        redeemedAt: invite.redeemedAt.map { formatter.string(from: $0) },
+                        redemptionAccountDID: invite.redemptionAccountDID
+                    )
+                }
+                try AccountCommandSupport.write(Output(invites: entries))
+            }
+        }
 
         /// Read-only report of stored space-policy conversion hazards for one
         /// account database. Before v29 it predicts each conversion; afterwards

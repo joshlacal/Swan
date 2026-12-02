@@ -1,0 +1,1891 @@
+import Crypto
+import Foundation
+import HTTPTypes
+import Hummingbird
+import HummingbirdTesting
+import Logging
+import NIOConcurrencyHelpers
+import NIOCore
+import Petrel
+import PetrelCrypto
+import PetrelPLC
+import PetrelRepo
+@testable import SwanAccounts
+@testable import SwanCore
+@testable import SwanHTTP
+@testable import SwanOAuth
+import SwanPublicWire
+@testable import SwanSQLite
+import SwanSpaces
+import SwanStorage
+@testable import swan
+import XCTest
+
+// MARK: - In-Memory Test Doubles
+
+private actor MockMigrationPLCClient: PLCClient {
+    private var audits: [String: [PLCAuditEntry]] = [:]
+    private(set) var submittedOperations: [(did: String, operation: PLCSignedOperation)] = []
+
+    func registerGenesis(
+        did: String,
+        operation: PLCSignedOperation,
+        createdAt: String = "2024-01-15T10:00:00.000Z"
+    ) throws {
+        let entry = PLCAuditEntry(
+            did: did,
+            operation: operation,
+            cid: try operation.cid.string,
+            nullified: false,
+            createdAt: createdAt
+        )
+        _ = try PLCAuditLogVerifier.verify([entry], did: did)
+        audits[did] = [entry]
+    }
+
+    func submit(did: String, operation: PLCSignedOperation) async throws {
+        guard var current = audits[did], !current.isEmpty else {
+            throw PetrelPLCError.notFound(did: did)
+        }
+        let verified = try PLCAuditLogVerifier.verify(current, did: did)
+        try verified.verifyNextOperation(operation)
+        let entry = PLCAuditEntry(
+            did: did,
+            operation: operation,
+            cid: try operation.cid.string,
+            nullified: false,
+            createdAt: "2026-12-01T12:00:00.000Z"
+        )
+        current.append(entry)
+        _ = try PLCAuditLogVerifier.verify(current, did: did)
+        audits[did] = current
+        submittedOperations.append((did: did, operation: operation))
+    }
+
+    func fetchAudit(did: String) async throws -> [PLCAuditEntry] {
+        guard let current = audits[did] else {
+            throw PetrelPLCError.notFound(did: did)
+        }
+        return current
+    }
+
+    func fetchState(did: String) async throws -> PLCDocumentData {
+        let audit = try await fetchAudit(did: did)
+        let verified = try PLCAuditLogVerifier.verify(audit, did: did)
+        guard let doc = verified.documentData else {
+            throw PetrelPLCError.tombstoned(did: did)
+        }
+        return doc
+    }
+
+    func submitCount() -> Int {
+        submittedOperations.count
+    }
+}
+
+private actor WireReplayCARSink: PublicRepositoryCARByteSink {
+    private(set) var data = Data()
+
+    func write(_ bytes: Data) async throws {
+        data.append(bytes)
+    }
+}
+
+private actor WireReplayBlockStream: PublicRepositoryCARBlockStream {
+    private let blocks: [PublicRepositoryBlock]
+    private var index = 0
+
+    init(_ blocks: [PublicRepositoryBlock]) {
+        self.blocks = blocks
+    }
+
+    func nextBlock() async throws -> PublicRepositoryBlock? {
+        guard index < blocks.count else { return nil }
+        let block = blocks[index]
+        index += 1
+        return block
+    }
+}
+
+private struct WireReplayPublicMutationDirectory: PublicRepositoryMutationDirectory {
+    let directory: SQLitePreMigratedAccountDirectory
+    let controls: SQLiteControlDatabase
+
+    func publicRepositoryMutationTarget(
+        selector: String
+    ) async throws -> PublicRepositoryMutationTarget? {
+        let account: AccountControlAccount?
+        if (try? AccountIdentifiers.validateDID(selector)) != nil {
+            account = try await controls.account(did: selector)
+        } else if let handle = try? AccountIdentifiers.canonicalHandle(selector) {
+            account = try await controls.account(canonicalHandle: handle)
+        } else {
+            account = nil
+        }
+        guard let account,
+              account.status == .active,
+              let db = try await directory.migrationAccountDatabase(did: account.did) else {
+            return nil
+        }
+        return try PublicRepositoryMutationTarget(
+            did: account.did,
+            status: account.status,
+            store: db
+        )
+    }
+}
+
+private struct WireReplayCommitSignerProvider: PublicRepositoryMutationSignerProvider {
+    let keyStore: FileAccountKeyStore
+    let controls: SQLiteControlDatabase
+
+    func signer(
+        for did: String
+    ) async throws -> PublicRepositoryMutationSigner {
+        guard let account = try await controls.account(did: did),
+              let signingRef = account.signingKey else {
+            throw PublicRepositoryMutationCapabilityError.unavailable
+        }
+        let ref = try AccountKeyReference(
+            accountDID: did,
+            purpose: .signing,
+            generation: signingRef.generation
+        )
+        let raw = try await keyStore.key(for: ref)
+        let key = try P256.Signing.PrivateKey(rawRepresentation: raw)
+        return PublicRepositoryMutationSigner(
+            generation: signingRef.generation,
+            signer: P256PublicRepositoryCommitSigner(privateKey: key)
+        )
+    }
+}
+
+private struct WireReplaySpaceSigningKeyResolver: SpaceCredentialSigningKeyResolver {
+    func signingKey(for authority: String) async throws -> SpaceCredentialAuthoritySigningKey? { nil }
+}
+
+private struct WireReplaySpaceDelegationKeyResolver: SpaceDelegationPublicKeyResolver {
+    func publicKey(for issuer: String, keyID: String) async throws -> PermissionedDataJWTVerificationKey? { nil }
+}
+
+private struct WireReplaySpaceCredentialKeyResolver: SpaceCredentialPublicKeyResolver {
+    func publicKey(for issuer: String, keyID: String) async throws -> PermissionedDataJWTVerificationKey? { nil }
+}
+
+private final class WireReplayServiceAuthIssuer: SwanProxyServiceTokenIssuing, @unchecked Sendable {
+    private let lock = NIOLockedValueBox<Int>(0)
+
+    var callCount: Int {
+        lock.withLockedValue { $0 }
+    }
+
+    func issueProxyServiceToken(
+        issuer: String,
+        audience: String,
+        method: String,
+        now: Date
+    ) async throws -> String {
+        lock.withLockedValue { $0 += 1 }
+        return "mock-service-auth.\(issuer).\(audience).\(method)"
+    }
+}
+
+// MARK: - Wire-Replay & Security Test Suite
+
+final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
+    private static let publicURL = URL(string: "https://swan.place")!
+    private static let serviceDID = "did:web:swan.place"
+    private static let oldPDSOrigin = "https://morel.us-east.host.bsky.network"
+
+    private func packageRoot() -> URL {
+        URL(filePath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private struct Harness {
+        let root: URL
+        let dataDirectory: URL
+        let keyDirectory: URL
+        let control: SQLiteControlDatabase
+        let directory: SQLitePreMigratedAccountDirectory
+        let keyStore: FileAccountKeyStore
+        let keyConfig: AccountKeyEncryptionConfiguration
+        let inviteService: SignupInviteService
+        let legacySessions: DurableLegacySessionService
+        let serviceAuthIssuer: WireReplayServiceAuthIssuer
+        let plcClient: MockMigrationPLCClient
+        let server: SwanHTTPServer
+
+        func close() async {
+            try? await directory.close()
+            try? await control.close()
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    private func makeHarness(
+        existingRoot: URL? = nil,
+        existingPLC: MockMigrationPLCClient? = nil
+    ) async throws -> Harness {
+        let root: URL
+        if let existingRoot {
+            root = existingRoot
+        } else {
+            root = FileManager.default.temporaryDirectory
+                .appending(path: "InboundMigrationWireReplayTests-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(
+                at: root,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let dataDir = root.appending(path: "data")
+        let keyDir = root.appending(path: "keys")
+        try FileManager.default.createDirectory(
+            at: dataDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try FileManager.default.createDirectory(
+            at: keyDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        let control = try await SQLiteControlDatabase(dataDirectory: dataDir)
+        let directory: SQLitePreMigratedAccountDirectory
+        do {
+            directory = try await SQLitePreMigratedAccountDirectory.bootstrap(
+                dataDirectory: dataDir,
+                controlStore: control,
+                publicIdentityVerifier: SwanPublicPLCGenesisVerifier(),
+                preopenMigratingAccounts: true
+            )
+        } catch {
+            try? await control.close()
+            throw error
+        }
+        do {
+            let keyConfig = try AccountKeyEncryptionConfiguration(
+                activeKeyID: "primary",
+                activeKey: Data(repeating: 0x2A, count: 32)
+            )
+            let keyStore = try FileAccountKeyStore(root: keyDir, configuration: keyConfig)
+            let keyProvisioner = AccountKeyProvisioner(keyStore: keyStore)
+            let passwordHasher = try LibsodiumArgon2idHasher()
+            let credentials = try AppPasswordCredentials()
+            let factorTokens = FactorTokenService(store: control)
+            let accounts = DurableAccountDirectory(
+                store: control,
+                passwordHasher: passwordHasher,
+                verificationExecutor: try Argon2idVerificationExecutor(hasher: passwordHasher),
+                loginAdmissionService: AccountLoginAdmissionService(
+                    store: control,
+                    key: try AccountLoginAdmissionKey(Data(repeating: 0x3C, count: 32))
+                ),
+                loginFactorTokenVerifier: factorTokens,
+                authenticationFactors: control
+            )
+            let legacySessions = try DurableLegacySessionService(
+                store: control,
+                appPasswords: control,
+                accountControlStore: control,
+                credentials: credentials,
+                serviceDID: Self.serviceDID,
+                serverKey: Data(repeating: 0x4D, count: 32)
+            )
+            let serviceAuthIssuer = WireReplayServiceAuthIssuer()
+            let legacySessionXRPC = SwanLegacySessionXRPCServer(
+                sessions: legacySessions,
+                credentials: credentials,
+                appPasswords: control,
+                accounts: accounts,
+                directory: SwanDurableLegacySessionDirectory(store: control),
+                loginClientIdentityPolicy: .direct,
+                serviceAuthIssuer: serviceAuthIssuer,
+                minimumFailedLoginDuration: .milliseconds(1),
+                allowDeactivatedAccountSessions: true
+            )
+            let oauthRuntime = try SwanOAuthRuntime(
+                controlStore: control,
+                serverKey: Data(repeating: 0x5E, count: 32)
+            )
+            let oauthAuthorizer = try SwanOAuthResourceAuthorizer(
+                publicURL: Self.publicURL,
+                runtime: oauthRuntime,
+                accountControlStore: control,
+                legacySessions: legacySessions
+            )
+            let actorPreferencesXRPC = SwanActorPreferencesXRPCServer(
+                authorizer: oauthAuthorizer,
+                store: control
+            )
+            let inviteService = SignupInviteService(
+                secret: try SignupSecret(Data(repeating: 0x6F, count: 32))
+            )
+            let plcClient = existingPLC ?? MockMigrationPLCClient()
+            let lifecycleEmitter = SQLitePublicLifecycleEmitter(control: control, accounts: directory)
+
+            let inboundMigrationXRPC = try SwanInboundMigrationXRPCServer(
+                serviceDID: Self.serviceDID,
+                publicURL: Self.publicURL,
+                availableUserDomains: [".swan.place"],
+                dataDirectory: dataDir,
+                controlStore: control,
+                accountDirectory: directory,
+                keyStore: keyStore,
+                keyProvisioner: keyProvisioner,
+                passwordHasher: passwordHasher,
+                sessions: legacySessions,
+                inviteService: inviteService,
+                plcClient: plcClient,
+                didWebFetcher: nil,
+                lifecycleEmitter: lifecycleEmitter,
+                loginClientIdentityPolicy: .direct,
+                inviteRateAdmission: try SignupInviteRateAdmission(maximum: 50, globalMaximum: 500, window: 60),
+                oauthAuthorizer: oauthAuthorizer
+            )
+
+            let profile = try ProtocolProfile.load(
+                from: packageRoot().appending(path: "Profiles/permissioned-data-0016-2026-11-12.json")
+            )
+            let credentialExchangeConfig = SwanSpaceCredentialHTTPConfiguration(
+                authoritySigningKeys: WireReplaySpaceSigningKeyResolver(),
+                delegationPublicKeys: WireReplaySpaceDelegationKeyResolver(),
+                credentialPublicKeys: WireReplaySpaceCredentialKeyResolver()
+            )
+            let server = SwanHTTPServer(
+                profile: profile,
+                configuration: .init(
+                    host: "127.0.0.1",
+                    port: 3000,
+                    publicURL: Self.publicURL,
+                    inviteCodeRequired: true,
+                    availableUserDomains: [".swan.place"]
+                ),
+                oauthRuntime: oauthRuntime,
+                authenticatedGetSpaceDirectory: directory,
+                accountControlStore: control,
+                spaceCredentialExchangeConfiguration: credentialExchangeConfig,
+                publicRepositoryReadDirectory: directory,
+                publicRepositoryMutationDirectory: WireReplayPublicMutationDirectory(
+                    directory: directory,
+                    controls: control
+                ),
+                publicRepositoryMutationSignerProvider: WireReplayCommitSignerProvider(
+                    keyStore: keyStore,
+                    controls: control
+                ),
+                publicBlobSpoolAdmission: directory.publicRepositorySpoolAdmission,
+                blobStreamAdmission: directory.publicRepositorySpoolAdmission,
+                legacySessionXRPC: legacySessionXRPC,
+                inboundMigrationXRPC: inboundMigrationXRPC,
+                actorPreferencesXRPC: actorPreferencesXRPC,
+                simpleSpaceLifecycleDirectory: directory
+            )
+
+            return Harness(
+                root: root,
+                dataDirectory: dataDir,
+                keyDirectory: keyDir,
+                control: control,
+                directory: directory,
+                keyStore: keyStore,
+                keyConfig: keyConfig,
+                inviteService: inviteService,
+                legacySessions: legacySessions,
+                serviceAuthIssuer: serviceAuthIssuer,
+                plcClient: plcClient,
+                server: server
+            )
+        } catch {
+            try? await directory.close()
+            try? await control.close()
+            throw error
+        }
+    }
+
+    private func mintInvite(
+        in harness: Harness,
+        issuedAt: Date = Date(),
+        expiresAt: Date? = Date().addingTimeInterval(3_600)
+    ) async throws -> String {
+        let issued = try harness.inviteService.generate(expiresAt: expiresAt)
+        let invite = try SignupInvite(
+            digest: issued.digest,
+            issuedAt: issuedAt,
+            expiresAt: issued.expiresAt
+        )
+        try await harness.control.persistInvite(invite)
+        return issued.code
+    }
+
+    private func createOldAccountIdentityK256(
+        handle: String,
+        in plcClient: MockMigrationPLCClient
+    ) async throws -> (did: String, signingKey: K256Keypair, rotationKey: K256Keypair, genesisCID: String) {
+        let signingKey = K256Keypair.generate()
+        let rotationKey = K256Keypair.generate()
+        let unsigned = PLCUnsignedOperation.regular(try PLCUnsignedRegularOperation(
+            rotationKeys: [rotationKey.didKey],
+            verificationMethods: ["atproto": signingKey.didKey],
+            alsoKnownAs: ["at://\(handle)"],
+            services: [
+                "atproto_pds": PLCService(
+                    type: "AtprotoPersonalDataServer",
+                    endpoint: Self.oldPDSOrigin
+                ),
+            ],
+            prev: nil
+        ))
+        let signed = try await PLCOperationCodec.sign(unsigned, with: rotationKey)
+        let did = try PLCOperationCodec.genesisDID(for: signed)
+        try await plcClient.registerGenesis(did: did, operation: signed)
+        return (did: did, signingKey: signingKey, rotationKey: rotationKey, genesisCID: try signed.cid.string)
+    }
+
+    private func createOldAccountIdentityP256(
+        handle: String,
+        in plcClient: MockMigrationPLCClient
+    ) async throws -> (did: String, signingKey: P256Keypair, rotationKey: P256Keypair, genesisCID: String) {
+        let signingKey = P256Keypair(P256.Signing.PrivateKey())
+        let rotationKey = P256Keypair(P256.Signing.PrivateKey())
+        let unsigned = PLCUnsignedOperation.regular(try PLCUnsignedRegularOperation(
+            rotationKeys: [rotationKey.didKey],
+            verificationMethods: ["atproto": signingKey.didKey],
+            alsoKnownAs: ["at://\(handle)"],
+            services: [
+                "atproto_pds": PLCService(
+                    type: "AtprotoPersonalDataServer",
+                    endpoint: Self.oldPDSOrigin
+                ),
+            ],
+            prev: nil
+        ))
+        let signed = try await PLCOperationCodec.sign(unsigned, with: rotationKey)
+        let did = try PLCOperationCodec.genesisDID(for: signed)
+        try await plcClient.registerGenesis(did: did, operation: signed)
+        return (did: did, signingKey: signingKey, rotationKey: rotationKey, genesisCID: try signed.cid.string)
+    }
+
+    /// Builds a genuine CAR v1 repository signed by `signingKey` (including
+    /// secp256k1 from an old PDS) containing a profile + post referencing two blobs.
+    private func buildSourceCAR(
+        did: String,
+        signingKey: any ATProtoSigner,
+        avatarBytes: Data,
+        imageBytes: Data
+    ) async throws -> (carBytes: Data, avatarCID: CID, imageCID: CID) {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appending(path: "OldPDSCAR-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: tempRoot,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let avatarCID = CID(
+            codec: .raw,
+            multihash: Multihash(
+                algorithm: Multihash.sha256Code,
+                length: Multihash.sha256Length,
+                digest: Data(SHA256.hash(data: avatarBytes))
+            )
+        )
+        let imageCID = CID(
+            codec: .raw,
+            multihash: Multihash(
+                algorithm: Multihash.sha256Code,
+                length: Multihash.sha256Length,
+                digest: Data(SHA256.hash(data: imageBytes))
+            )
+        )
+
+        let tempKey = P256.Signing.PrivateKey()
+        let oldDB = try await SQLiteAccountDatabase(dataDirectory: tempRoot, did: did)
+        do {
+            let genesis = try PublicRepositoryGenesisCodec.create(
+                did: did,
+                revision: "3l44444444442",
+                signingKey: tempKey
+            )
+            _ = try await oldDB.installPublicRepositoryGenesis(
+                genesis,
+                signingPublicKey: tempKey.publicKey,
+                installedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+            let loadedInitial = try await oldDB.loadPublicRepositoryState()
+            let initialState = try XCTUnwrap(loadedInitial)
+            let profilePath = try PublicRepositoryPath(collection: "app.bsky.actor.profile", recordKey: "self")
+            let postPath = try PublicRepositoryPath(collection: "app.bsky.feed.post", recordKey: "3l55555555552")
+
+            let batch = try PublicRepositoryWriteBatch(
+                writes: [
+                    .create(
+                        path: profilePath,
+                        record: PublicRecord([
+                            "$type": .string("app.bsky.actor.profile"),
+                            "displayName": .string("Alice Migrated"),
+                            "avatar": .object([
+                                "$type": .string("blob"),
+                                "ref": .link(avatarCID),
+                                "mimeType": .string("image/png"),
+                                "size": .integer(avatarBytes.count),
+                            ]),
+                        ])
+                    ),
+                    .create(
+                        path: postPath,
+                        record: PublicRecord([
+                            "$type": .string("app.bsky.feed.post"),
+                            "text": .string("Migrating to Swan via PDS MOOver!"),
+                            "createdAt": .string("2026-11-30T12:00:00.000Z"),
+                            "embed": .object([
+                                "$type": .string("app.bsky.embed.images"),
+                                "images": .array([
+                                    .object([
+                                        "alt": .string("swan"),
+                                        "image": .object([
+                                            "$type": .string("blob"),
+                                            "ref": .link(imageCID),
+                                            "mimeType": .string("image/jpeg"),
+                                            "size": .integer(imageBytes.count),
+                                        ]),
+                                    ]),
+                                ]),
+                            ]),
+                        ])
+                    ),
+                ],
+                expectedCommitCID: initialState.commitCID
+            )
+            let applied = try await PublicRepositoryEngine.apply(
+                repositoryDID: did,
+                currentState: initialState,
+                blocks: oldDB,
+                revision: "3l55555555554",
+                batch: batch,
+                signer: P256PublicRepositoryCommitSigner(privateKey: tempKey)
+            )
+
+            // Re-sign the commit with the caller's actual old PDS key (e.g. K256!).
+            let oldCommit = try await PublicRepositoryCommitCodec.prepare(
+                did: did,
+                revision: "3l55555555554",
+                dataCID: applied.state.dataCID,
+                currentRevision: nil,
+                signer: signingKey
+            )
+            var frames: [PublicRepositoryBlock] = [
+                PublicRepositoryBlock(cid: oldCommit.commitCID, bytes: oldCommit.signedCommitBytes),
+            ]
+            var seen: Set<CID> = [oldCommit.commitCID]
+            for block in applied.newBlocks.orderedBlocks where block.cid != applied.state.commitCID {
+                if seen.insert(block.cid).inserted {
+                    frames.append(block)
+                }
+            }
+            let sink = WireReplayCARSink()
+            _ = try await PublicRepositoryCAR.write(
+                rootCID: oldCommit.commitCID,
+                blocks: WireReplayBlockStream(frames),
+                to: sink
+            )
+            try await oldDB.close()
+            return (carBytes: await sink.data, avatarCID: avatarCID, imageCID: imageCID)
+        } catch {
+            try? await oldDB.close()
+            throw error
+        }
+    }
+
+    /// Builds genuine Spaces beta STAR archives (`exportSpaceMeta` + `getRepo`)
+    /// from a temporary source account database, including a Space blob reference.
+    private func buildSourceSpaceArchives(
+        ownerDID: String,
+        space: SpaceURI,
+        spaceBlobBytes: Data
+    ) async throws -> (metaSTAR: Data, repoSTAR: Data, spaceBlobCID: CID) {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appending(path: "OldPDSSpace-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: tempRoot,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let oldDB = try await SQLiteAccountDatabase(dataDirectory: tempRoot, did: ownerDID)
+        do {
+            let ownerAuth = AuthorizationContext.accountOAuth(
+                subject: ownerDID,
+                permissions: SwanScopePermissions(rawScopes: ["atproto"], subject: ownerDID)
+            )
+            let policy = SpacePolicy.member(try MemberSpacePolicy(publishPolicy: true))
+            _ = try await oldDB.createSimpleSpace(
+                space: space,
+                owner: ownerDID,
+                configuration: SimpleSpaceConfiguration(policy: policy),
+                authorization: ownerAuth
+            )
+
+            let spaceBlobCID = CID(
+                codec: .raw,
+                multihash: Multihash(
+                    algorithm: Multihash.sha256Code,
+                    length: Multihash.sha256Length,
+                    digest: Data(SHA256.hash(data: spaceBlobBytes))
+                )
+            )
+            _ = try await oldDB.putStreaming(
+                namespace: .staged,
+                mimeType: "application/octet-stream",
+                maximumBytes: 1_048_576
+            ) { sink in
+                try await sink(spaceBlobBytes)
+            }
+            let recordBytes = try DAGCBOR.encodeValue(OrderedCBORMap(entries: [
+                (key: "$type", value: "app.bsky.feed.post"),
+                (key: "text", value: "Private space note migrated via MOOver"),
+                (key: "attachment", value: OrderedCBORMap(entries: [
+                    (key: "$type", value: "blob"),
+                    (key: "ref", value: ATProtoLink(cid: spaceBlobCID)),
+                    (key: "mimeType", value: "application/octet-stream"),
+                    (key: "size", value: spaceBlobBytes.count),
+                ])),
+            ]))
+            let stateBefore = try await oldDB.repositoryState(space: space, author: ownerDID)
+            let wireRev = try TID(tidString: await TIDGenerator.next())
+            _ = try await oldDB.apply(
+                space: space,
+                author: ownerDID,
+                expectedRevision: stateBefore?.revision ?? 0,
+                requestID: UUID(),
+                wireRevision: wireRev,
+                writes: [
+                    .create(
+                        uri: try SpaceRecordURI(
+                            space: space,
+                            author: ownerDID,
+                            collection: "app.bsky.feed.post",
+                            rkey: "migrated-1"
+                        ),
+                        value: recordBytes,
+                        cid: CID.fromDAGCBOR(recordBytes).string
+                    ),
+                ]
+            )
+
+            let metaArchive = try await oldDB.exportSpaceMeta(space: space, authorization: ownerAuth)
+            let metaSTAR = try SpaceMetaSTARCodec.encode(metaArchive)
+
+            let loadedSpaceState = try await oldDB.repositoryState(space: space, author: ownerDID)
+            let state = try XCTUnwrap(loadedSpaceState)
+            let rows = try await oldDB.connection.query(
+                """
+                SELECT collection, rkey, value, cid FROM permissioned_space_records
+                WHERE space_uri = ? AND author_did = ? ORDER BY collection, rkey
+                """,
+                [.text(space.rawValue), .text(ownerDID)]
+            )
+            let records = try rows.map { row -> SpaceRecord in
+                let value = try XCTUnwrap(row.column("value").flatMap { Data(sqliteData: $0) })
+                return SpaceRecord(
+                    uri: try SpaceRecordURI(
+                        space: space,
+                        author: ownerDID,
+                        collection: row.column("collection")?.string ?? "",
+                        rkey: row.column("rkey")?.string ?? ""
+                    ),
+                    value: value,
+                    cid: row.column("cid")?.string ?? "",
+                    revision: 0
+                )
+            }
+            let commit = try SpaceRepositoryCommit(
+                repo: ownerDID,
+                space: space,
+                rev: state.wireRevision.toString(),
+                data: state.commitment
+            )
+            let repoSTAR = try SpaceSTARCodec.encode(commit: commit, records: records)
+            try await oldDB.close()
+            return (metaSTAR: metaSTAR, repoSTAR: repoSTAR, spaceBlobCID: spaceBlobCID)
+        } catch {
+            try? await oldDB.close()
+            throw error
+        }
+    }
+
+    private func decodeJSON(_ buffer: ByteBuffer) throws -> [String: Any] {
+        let data = Data(buffer: buffer)
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func jsonBody(_ object: [String: Any]) throws -> ByteBuffer {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return ByteBuffer(bytes: data)
+    }
+
+    // MARK: - Test 1: Complete PDS MOOver Wire Replay + Spaces Beta + Cold Restart
+
+    func testFullPDSMooverWireReplayWithSpacesBetaAndColdRestart() async throws {
+        let harness = try await makeHarness()
+        let activeHarness = NIOLockedValueBox<Harness?>(harness)
+        addTeardownBlock {
+            if let h = activeHarness.withLockedValue({ let v = $0; $0 = nil; return v }) {
+                await h.close()
+            }
+        }
+
+        let oldIdentity = try await createOldAccountIdentityK256(
+            handle: "alice.bsky.social",
+            in: harness.plcClient
+        )
+        let inviteCode = try await mintInvite(in: harness)
+        let avatarBytes = Data("fake-png-avatar-bytes-1234567890".utf8)
+        let imageBytes = Data("fake-jpeg-post-image-bytes-abcdefghij".utf8)
+        let sourceCAR = try await buildSourceCAR(
+            did: oldIdentity.did,
+            signingKey: oldIdentity.signingKey,
+            avatarBytes: avatarBytes,
+            imageBytes: imageBytes
+        )
+
+        let ownSpace = try SpaceURI(
+            authority: oldIdentity.did,
+            spaceType: "app.bsky.bookmarks",
+            skey: "mine"
+        )
+        let spaceBlobBytes = Data("private-space-blob-bytes-xyz987654".utf8)
+        let spaceArchives = try await buildSourceSpaceArchives(
+            ownerDID: oldIdentity.did,
+            space: ownSpace,
+            spaceBlobBytes: spaceBlobBytes
+        )
+
+        let serviceAuthJWT = try await ServiceJWT.mint(
+            issuer: oldIdentity.did,
+            audience: Self.serviceDID,
+            lexiconMethod: "com.atproto.server.createAccount",
+            signer: oldIdentity.signingKey
+        )
+
+        let app = harness.server.buildApplication(
+            logger: Logger(label: "InboundMigrationWireReplayTests.full")
+        )
+        let activatedAccessJWT = NIOLockedValueBox("")
+
+        try await app.test(.live) { client in
+            // 1. describeServer
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.describeServer",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["did"] as? String, Self.serviceDID)
+                XCTAssertEqual(json["inviteCodeRequired"] as? Bool, true)
+                XCTAssertEqual(json["availableUserDomains"] as? [String], [".swan.place"])
+            }
+
+            // 2. PDS MOOver probeSpacesSupport: POST authorizeSpaceSync {} -> 400 InvalidRequest
+            try await client.execute(
+                uri: "/xrpc/com.atproto.space.authorizeSpaceSync",
+                method: .post,
+                headers: [.contentType: "application/json"],
+                body: ByteBuffer(string: "{}")
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "InvalidRequest")
+            }
+
+            // 3. describeRepo before creation -> 400 RepoNotFound
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.describeRepo?repo=\(oldIdentity.did)",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "RepoNotFound")
+            }
+
+            // 4. createAccount with ES256K service-auth JWT + inviteCode
+            var accessJWT = ""
+            var refreshJWT = ""
+            let createBody = try self.jsonBody([
+                "did": oldIdentity.did,
+                "handle": "alice.swan.place",
+                "email": "alice@example.com",
+                "password": "correct-horse-battery-staple!",
+                "inviteCode": inviteCode,
+            ])
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(serviceAuthJWT)",
+                ],
+                body: createBody
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["did"] as? String, oldIdentity.did)
+                XCTAssertEqual(json["handle"] as? String, "alice.swan.place")
+                accessJWT = try XCTUnwrap(json["accessJwt"] as? String)
+                refreshJWT = try XCTUnwrap(json["refreshJwt"] as? String)
+                XCTAssertFalse(accessJWT.isEmpty)
+                XCTAssertFalse(refreshJWT.isEmpty)
+            }
+
+            // 5. Deactivated account isolation: anonymous public reads & write mutations denied!
+            for readPath in [
+                "/xrpc/com.atproto.repo.describeRepo?repo=\(oldIdentity.did)",
+                "/xrpc/com.atproto.repo.getRecord?repo=\(oldIdentity.did)&collection=app.bsky.actor.profile&rkey=self",
+                "/xrpc/com.atproto.sync.getRepo?did=\(oldIdentity.did)",
+            ] {
+                try await client.execute(uri: readPath, method: .get) { response in
+                    XCTAssertEqual(response.status, .badRequest, readPath)
+                    let json = try self.decodeJSON(response.body)
+                    XCTAssertEqual(json["error"] as? String, "RepoDeactivated", readPath)
+                }
+            }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.createRecord",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: try self.jsonBody([
+                    "repo": oldIdentity.did,
+                    "collection": "app.bsky.feed.post",
+                    "record": ["$type": "app.bsky.feed.post", "text": "blocked while deactivated"],
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .unauthorized)
+            }
+
+            // 6. Deactivated createSession (identifier = DID), getSession, refreshSession
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createSession",
+                method: .post,
+                headers: [.contentType: "application/json"],
+                body: try self.jsonBody([
+                    "identifier": oldIdentity.did,
+                    "password": "correct-horse-battery-staple!",
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["did"] as? String, oldIdentity.did)
+                XCTAssertEqual(json["active"] as? Bool, false)
+                XCTAssertEqual(json["status"] as? String, "deactivated")
+                accessJWT = try XCTUnwrap(json["accessJwt"] as? String)
+                refreshJWT = try XCTUnwrap(json["refreshJwt"] as? String)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.getSession",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["active"] as? Bool, false)
+                XCTAssertEqual(json["status"] as? String, "deactivated")
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.refreshSession",
+                method: .post,
+                headers: [.authorization: "Bearer \(refreshJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["active"] as? Bool, false)
+                XCTAssertEqual(json["status"] as? String, "deactivated")
+                accessJWT = try XCTUnwrap(json["accessJwt"] as? String)
+                refreshJWT = try XCTUnwrap(json["refreshJwt"] as? String)
+            }
+
+            // 7. importRepo with genuine K256-signed CAR
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.ipld.car",
+                    .contentLength: String(sourceCAR.carBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: sourceCAR.carBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            // 8. checkAccountStatus before blob upload & PLC cutover
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.checkAccountStatus",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["activated"] as? Bool, false)
+                XCTAssertEqual(json["validDid"] as? Bool, false)
+                XCTAssertEqual(json["indexedRecords"] as? Int, 2)
+                XCTAssertEqual(json["expectedBlobs"] as? Int, 2)
+                XCTAssertEqual(json["importedBlobs"] as? Int, 0)
+            }
+
+            // 9. listMissingBlobs with cursor pagination (limit=1 across 2 blobs)
+            var foundCIDs: [String] = []
+            var cursor: String?
+            for page in 0 ..< 3 {
+                let query = cursor.map { "limit=1&cursor=\($0)" } ?? "limit=1"
+                try await client.execute(
+                    uri: "/xrpc/com.atproto.repo.listMissingBlobs?\(query)",
+                    method: .get,
+                    headers: [.authorization: "Bearer \(accessJWT)"]
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                    let json = try self.decodeJSON(response.body)
+                    let blobs = try XCTUnwrap(json["blobs"] as? [[String: Any]])
+                    for entry in blobs {
+                        foundCIDs.append(try XCTUnwrap(entry["cid"] as? String))
+                    }
+                    cursor = json["cursor"] as? String
+                    if page == 2 {
+                        XCTAssertTrue(blobs.isEmpty)
+                        XCTAssertNil(cursor)
+                    }
+                }
+                if cursor == nil { break }
+            }
+            XCTAssertEqual(
+                Set(foundCIDs),
+                Set([sourceCAR.avatarCID.string, sourceCAR.imageCID.string])
+            )
+
+            // 10. uploadBlob for both missing public blobs while still deactivated
+            for (bytes, mime) in [(avatarBytes, "image/png"), (imageBytes, "image/jpeg")] {
+                try await client.execute(
+                    uri: "/xrpc/com.atproto.repo.uploadBlob",
+                    method: .post,
+                    headers: [
+                        .contentType: mime,
+                        .contentLength: String(bytes.count),
+                        .authorization: "Bearer \(accessJWT)",
+                    ],
+                    body: ByteBuffer(bytes: bytes)
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                }
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.listMissingBlobs",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                let blobs = try XCTUnwrap(json["blobs"] as? [[String: Any]])
+                XCTAssertTrue(blobs.isEmpty)
+                XCTAssertNil(json["cursor"])
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.checkAccountStatus",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["expectedBlobs"] as? Int, 2)
+                XCTAssertEqual(json["importedBlobs"] as? Int, 2)
+            }
+
+            // 11. Spaces beta: importSpaceMeta -> space.importRepo -> uploadBlob for Space blob
+            try await client.execute(
+                uri: "/xrpc/com.atproto.space.importSpaceMeta",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.dasl.star",
+                    .contentLength: String(spaceArchives.metaSTAR.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: spaceArchives.metaSTAR)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.space.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.dasl.star",
+                    .contentLength: String(spaceArchives.repoSTAR.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: spaceArchives.repoSTAR)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.uploadBlob",
+                method: .post,
+                headers: [
+                    .contentType: "application/octet-stream",
+                    .contentLength: String(spaceBlobBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: spaceBlobBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            // 12. putPreferences while deactivated
+            try await client.execute(
+                uri: "/xrpc/app.bsky.actor.putPreferences",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: try self.jsonBody([
+                    "preferences": [
+                        [
+                            "$type": "app.bsky.actor.defs#adultContentPref",
+                            "enabled": true,
+                        ],
+                    ],
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            // 13. getRecommendedDidCredentials (must include atproto AND atproto_kem!)
+            var recommendedRotationKeys: [String] = []
+            var recommendedVerificationMethods: [String: String] = [:]
+            var recommendedAlsoKnownAs: [String] = []
+            var recommendedServices: [String: PLCService] = [:]
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.getRecommendedDidCredentials",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                recommendedRotationKeys = try XCTUnwrap(json["rotationKeys"] as? [String])
+                recommendedVerificationMethods = try XCTUnwrap(json["verificationMethods"] as? [String: String])
+                recommendedAlsoKnownAs = try XCTUnwrap(json["alsoKnownAs"] as? [String])
+                let services = try XCTUnwrap(json["services"] as? [String: [String: String]])
+                let pds = try XCTUnwrap(services["atproto_pds"])
+                XCTAssertEqual(pds["type"], "AtprotoPersonalDataServer")
+                XCTAssertEqual(pds["endpoint"], "https://swan.place")
+                XCTAssertNotNil(recommendedVerificationMethods["atproto"])
+                XCTAssertNotNil(recommendedVerificationMethods["atproto_kem"])
+                XCTAssertEqual(recommendedAlsoKnownAs, ["at://alice.swan.place"])
+                recommendedServices = [
+                    "atproto_pds": PLCService(
+                        type: try XCTUnwrap(pds["type"]),
+                        endpoint: try XCTUnwrap(pds["endpoint"])
+                    ),
+                ]
+            }
+
+            // 14. Sign PLC update with old K256 rotation key (preserving user's own recovery key + Swan's rotation key)
+            let userRecoveryKey = K256Keypair.generate()
+            let updateUnsigned = PLCUnsignedOperation.regular(try PLCUnsignedRegularOperation(
+                rotationKeys: [userRecoveryKey.didKey] + recommendedRotationKeys,
+                verificationMethods: recommendedVerificationMethods,
+                alsoKnownAs: recommendedAlsoKnownAs,
+                services: recommendedServices,
+                prev: oldIdentity.genesisCID
+            ))
+            let signedUpdate = try await PLCOperationCodec.sign(updateUnsigned, with: oldIdentity.rotationKey)
+            let signedUpdateObject = try JSONSerialization.jsonObject(
+                with: try signedUpdate.canonicalJSON
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.submitPlcOperation",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: try self.jsonBody(["operation": signedUpdateObject])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.checkAccountStatus",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["activated"] as? Bool, false)
+                XCTAssertEqual(json["validDid"] as? Bool, true)
+            }
+
+            // 15. activateAccount (plus idempotent retry)
+            for _ in 0 ..< 2 {
+                try await client.execute(
+                    uri: "/xrpc/com.atproto.server.activateAccount",
+                    method: .post,
+                    headers: [.authorization: "Bearer \(accessJWT)"]
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                }
+            }
+
+            // 16. Post-activation end-to-end reads
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.checkAccountStatus",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["activated"] as? Bool, true)
+                XCTAssertEqual(json["validDid"] as? Bool, true)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.describeRepo?repo=\(oldIdentity.did)",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                let collections = Set(try XCTUnwrap(json["collections"] as? [String]))
+                XCTAssertEqual(collections, ["app.bsky.actor.profile", "app.bsky.feed.post"])
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.getRecord?repo=\(oldIdentity.did)&collection=app.bsky.feed.post&rkey=3l55555555552",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                let value = try XCTUnwrap(json["value"] as? [String: Any])
+                XCTAssertEqual(value["text"] as? String, "Migrating to Swan via PDS MOOver!")
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.sync.getBlob?did=\(oldIdentity.did)&cid=\(sourceCAR.avatarCID.string)",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                XCTAssertEqual(Data(buffer: response.body), avatarBytes)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.sync.getRepo?did=\(oldIdentity.did)",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                XCTAssertGreaterThan(response.body.readableBytes, 0)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/app.bsky.actor.getPreferences",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                let prefs = try XCTUnwrap(json["preferences"] as? [[String: Any]])
+                XCTAssertEqual(prefs.count, 1)
+                XCTAssertEqual(prefs.first?["$type"] as? String, "app.bsky.actor.defs#adultContentPref")
+            }
+
+            activatedAccessJWT.withLockedValue { $0 = accessJWT }
+        }
+
+        // Verify firehose outbox events AND Space record + promoted Space blob in account DB.
+        // Lifecycle #identity + #account(active:true) live in control.sqlite's lifecycle_event_batches;
+        // #sync lives in the per-account DB's public_firehose_outbox.
+        let pendingLifecycle = try await harness.control.nextPendingLifecycleBatch(did: oldIdentity.did)
+        let lifecycleBatch = try XCTUnwrap(pendingLifecycle)
+        let lifecycleKinds = Set(lifecycleBatch.items.map(\.kind))
+        XCTAssertTrue(lifecycleKinds.contains(.identity))
+        XCTAssertTrue(lifecycleKinds.contains(.account))
+
+        let loadedActiveDB = try await harness.directory.migrationAccountDatabase(did: oldIdentity.did)
+        let activeDB = try XCTUnwrap(loadedActiveDB)
+        let outbox = try await activeDB.pendingPublicFirehoseOutbox()
+        let outboxKinds = Set(outbox.map(\.kind))
+        XCTAssertTrue(outboxKinds.contains(.sync))
+
+        let spaceRecordRows = try await activeDB.connection.query(
+            "SELECT rkey FROM permissioned_space_records WHERE space_uri = ? AND author_did = ? AND collection = 'app.bsky.feed.post'",
+            [.text(ownSpace.rawValue), .text(oldIdentity.did)]
+        )
+        XCTAssertEqual(spaceRecordRows.map { $0.column("rkey")?.string }, ["migrated-1"])
+        let spaceBlobEdges = try await activeDB.connection.query(
+            "SELECT namespace_kind, space_uri FROM blob_namespace_references WHERE cid = ?",
+            [.text(spaceArchives.spaceBlobCID.string)]
+        )
+        XCTAssertEqual(spaceBlobEdges.map { $0.column("namespace_kind")?.string }, ["space"])
+        XCTAssertEqual(spaceBlobEdges.first?.column("space_uri")?.string, ownSpace.rawValue)
+
+        // Simulate a COLD PROCESS RESTART from disk and confirm public read admission passes!
+        let savedRoot = harness.root
+        let savedPLC = harness.plcClient
+        let finalAccessJWT = activatedAccessJWT.withLockedValue { $0 }
+        try await harness.directory.close()
+        try await harness.control.close()
+        activeHarness.withLockedValue { $0 = nil }
+
+        let restarted = try await makeHarness(existingRoot: savedRoot, existingPLC: savedPLC)
+        activeHarness.withLockedValue { $0 = restarted }
+        let restartedApp = restarted.server.buildApplication(
+            logger: Logger(label: "InboundMigrationWireReplayTests.restarted")
+        )
+        try await restartedApp.test(.live) { client in
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.getRecord?repo=\(oldIdentity.did)&collection=app.bsky.actor.profile&rkey=self",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                let value = try XCTUnwrap(json["value"] as? [String: Any])
+                XCTAssertEqual(value["displayName"] as? String, "Alice Migrated")
+            }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.sync.getBlob?did=\(oldIdentity.did)&cid=\(sourceCAR.imageCID.string)",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                XCTAssertEqual(Data(buffer: response.body), imageBytes)
+            }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.checkAccountStatus",
+                method: .get,
+                headers: [.authorization: "Bearer \(finalAccessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["activated"] as? Bool, true)
+                XCTAssertEqual(json["validDid"] as? Bool, true)
+            }
+        }
+    }
+
+    // MARK: - Test 2: ES256 (P-256) Service Auth + Mid-Migration Restart Recovery
+
+    func testES256ServiceAuthAndMidMigrationRestartResume() async throws {
+        let harness = try await makeHarness()
+        let activeHarness = NIOLockedValueBox<Harness?>(harness)
+        addTeardownBlock {
+            if let h = activeHarness.withLockedValue({ let v = $0; $0 = nil; return v }) {
+                await h.close()
+            }
+        }
+
+        let oldIdentity = try await createOldAccountIdentityP256(
+            handle: "bob.example.net",
+            in: harness.plcClient
+        )
+        let inviteCode = try await mintInvite(in: harness)
+        let avatarBytes = Data("bob-p256-avatar-bytes".utf8)
+        let imageBytes = Data("bob-p256-post-image-bytes".utf8)
+        let sourceCAR = try await buildSourceCAR(
+            did: oldIdentity.did,
+            signingKey: oldIdentity.signingKey,
+            avatarBytes: avatarBytes,
+            imageBytes: imageBytes
+        )
+        let serviceAuthJWT = try await ServiceJWT.mint(
+            issuer: oldIdentity.did,
+            audience: Self.serviceDID,
+            lexiconMethod: "com.atproto.server.createAccount",
+            signer: oldIdentity.signingKey
+        )
+
+        let app1 = harness.server.buildApplication(
+            logger: Logger(label: "InboundMigrationWireReplayTests.p256.phase1")
+        )
+        try await app1.test(.live) { client in
+            var accessJWT = ""
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(serviceAuthJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "bob.swan.place",
+                    "email": "bob@example.com",
+                    "password": "p256-migration-password!",
+                    "inviteCode": inviteCode,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                accessJWT = try XCTUnwrap(json["accessJwt"] as? String)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.ipld.car",
+                    .contentLength: String(sourceCAR.carBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: sourceCAR.carBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+        }
+
+        // Crash/restart mid-migration before blobs, PLC cutover, or activation!
+        let savedRoot = harness.root
+        let savedPLC = harness.plcClient
+        try await harness.directory.close()
+        try await harness.control.close()
+        activeHarness.withLockedValue { $0 = nil }
+
+        let restarted = try await makeHarness(existingRoot: savedRoot, existingPLC: savedPLC)
+        activeHarness.withLockedValue { $0 = restarted }
+        let app2 = restarted.server.buildApplication(
+            logger: Logger(label: "InboundMigrationWireReplayTests.p256.phase2")
+        )
+        try await app2.test(.live) { client in
+            var accessJWT = ""
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createSession",
+                method: .post,
+                headers: [.contentType: "application/json"],
+                body: try self.jsonBody([
+                    "identifier": oldIdentity.did,
+                    "password": "p256-migration-password!",
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["active"] as? Bool, false)
+                XCTAssertEqual(json["status"] as? String, "deactivated")
+                accessJWT = try XCTUnwrap(json["accessJwt"] as? String)
+            }
+
+            // Still sees both missing blobs after restart, uploads them, submits PLC op, activates!
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.listMissingBlobs",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual((json["blobs"] as? [[String: Any]])?.count, 2)
+            }
+
+            for bytes in [avatarBytes, imageBytes] {
+                try await client.execute(
+                    uri: "/xrpc/com.atproto.repo.uploadBlob",
+                    method: .post,
+                    headers: [
+                        .contentType: "application/octet-stream",
+                        .contentLength: String(bytes.count),
+                        .authorization: "Bearer \(accessJWT)",
+                    ],
+                    body: ByteBuffer(bytes: bytes)
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                }
+            }
+
+            var recommendedRotationKeys: [String] = []
+            var recommendedVerificationMethods: [String: String] = [:]
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.getRecommendedDidCredentials",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                recommendedRotationKeys = try XCTUnwrap(json["rotationKeys"] as? [String])
+                recommendedVerificationMethods = try XCTUnwrap(json["verificationMethods"] as? [String: String])
+            }
+
+            let updateOp = try await PLCOperationCodec.sign(
+                .regular(try PLCUnsignedRegularOperation(
+                    rotationKeys: recommendedRotationKeys,
+                    verificationMethods: recommendedVerificationMethods,
+                    alsoKnownAs: ["at://bob.swan.place"],
+                    services: [
+                        "atproto_pds": PLCService(
+                            type: "AtprotoPersonalDataServer",
+                            endpoint: "https://swan.place"
+                        ),
+                    ],
+                    prev: oldIdentity.genesisCID
+                )),
+                with: oldIdentity.rotationKey
+            )
+            let opObj = try JSONSerialization.jsonObject(with: try updateOp.canonicalJSON)
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.submitPlcOperation",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: try self.jsonBody(["operation": opObj])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.activateAccount",
+                method: .post,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.getRecord?repo=\(oldIdentity.did)&collection=app.bsky.feed.post&rkey=3l55555555552",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+        }
+    }
+
+    // MARK: - Test 3: Comprehensive Negative Security Invariants
+
+    func testInboundMigrationNegativeSecurityInvariants() async throws {
+        let harness = try await makeHarness()
+        let activeHarness = NIOLockedValueBox<Harness?>(harness)
+        addTeardownBlock {
+            if let h = activeHarness.withLockedValue({ let v = $0; $0 = nil; return v }) {
+                await h.close()
+            }
+        }
+
+        let oldIdentity = try await createOldAccountIdentityK256(
+            handle: "carol.bsky.social",
+            in: harness.plcClient
+        )
+        let attackerKey = K256Keypair.generate()
+        let validInvite = try await mintInvite(in: harness)
+        let expiredInvite = "expired-invite-code-test-1234567890"
+        let expiredDigest = try harness.inviteService.digest(code: expiredInvite)
+        try await harness.control.persistInvite(try SignupInvite(
+            digest: expiredDigest,
+            issuedAt: Date().addingTimeInterval(-120),
+            expiresAt: Date().addingTimeInterval(-60)
+        ))
+
+        let app = harness.server.buildApplication(
+            logger: Logger(label: "InboundMigrationWireReplayTests.security")
+        )
+
+        try await app.test(.live) { client in
+            // 1. Missing Bearer token on createAccount with closed server -> 401
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [.contentType: "application/json"],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "carol.swan.place",
+                    "email": "carol@example.com",
+                    "password": "password-12345",
+                    "inviteCode": validInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .unauthorized)
+            }
+
+            // 2. Forged signature (wrong key) -> 401
+            let forgedJWT = try await ServiceJWT.mint(
+                issuer: oldIdentity.did,
+                audience: Self.serviceDID,
+                lexiconMethod: "com.atproto.server.createAccount",
+                signer: attackerKey
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(forgedJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "carol.swan.place",
+                    "email": "carol@example.com",
+                    "password": "password-12345",
+                    "inviteCode": validInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .unauthorized)
+            }
+
+            // 3. Wrong audience -> 401
+            let wrongAudJWT = try await ServiceJWT.mint(
+                issuer: oldIdentity.did,
+                audience: "did:web:other.example",
+                lexiconMethod: "com.atproto.server.createAccount",
+                signer: oldIdentity.signingKey
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(wrongAudJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "carol.swan.place",
+                    "email": "carol@example.com",
+                    "password": "password-12345",
+                    "inviteCode": validInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .unauthorized)
+            }
+
+            // 4. Wrong lxm -> 401
+            let wrongLxmJWT = try await ServiceJWT.mint(
+                issuer: oldIdentity.did,
+                audience: Self.serviceDID,
+                lexiconMethod: "com.atproto.repo.importRepo",
+                signer: oldIdentity.signingKey
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(wrongLxmJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "carol.swan.place",
+                    "email": "carol@example.com",
+                    "password": "password-12345",
+                    "inviteCode": validInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .unauthorized)
+            }
+
+            // 5. Expired service-auth JWT -> 401 ExpiredToken
+            let expiredJWT = try await ServiceJWT.mint(
+                issuer: oldIdentity.did,
+                audience: Self.serviceDID,
+                lexiconMethod: "com.atproto.server.createAccount",
+                signer: oldIdentity.signingKey,
+                now: Date().addingTimeInterval(-600),
+                lifetime: 60
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(expiredJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "carol.swan.place",
+                    "email": "carol@example.com",
+                    "password": "password-12345",
+                    "inviteCode": validInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .unauthorized)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "ExpiredToken")
+            }
+
+            // 6. Missing / bad / expired invite code -> 400 InvalidInviteCode
+            for badCode in [nil, "not-a-real-invite", expiredInvite] {
+                let freshJWT = try await ServiceJWT.mint(
+                    issuer: oldIdentity.did,
+                    audience: Self.serviceDID,
+                    lexiconMethod: "com.atproto.server.createAccount",
+                    signer: oldIdentity.signingKey
+                )
+                var payload: [String: Any] = [
+                    "did": oldIdentity.did,
+                    "handle": "carol.swan.place",
+                    "email": "carol@example.com",
+                    "password": "password-12345",
+                ]
+                if let badCode { payload["inviteCode"] = badCode }
+                try await client.execute(
+                    uri: "/xrpc/com.atproto.server.createAccount",
+                    method: .post,
+                    headers: [
+                        .contentType: "application/json",
+                        .authorization: "Bearer \(freshJWT)",
+                    ],
+                    body: try self.jsonBody(payload)
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    let json = try self.decodeJSON(response.body)
+                    XCTAssertEqual(json["error"] as? String, "InvalidInviteCode")
+                }
+            }
+
+            // 7. Create migrating account with valid invite, then verify JTI replay + duplicate DID + invite reuse!
+            let createJWT = try await ServiceJWT.mint(
+                issuer: oldIdentity.did,
+                audience: Self.serviceDID,
+                lexiconMethod: "com.atproto.server.createAccount",
+                signer: oldIdentity.signingKey
+            )
+            var accessJWT = ""
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(createJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "carol.swan.place",
+                    "email": "carol@example.com",
+                    "password": "password-12345",
+                    "inviteCode": validInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                accessJWT = try XCTUnwrap(json["accessJwt"] as? String)
+            }
+
+            // Replay exact same JWT -> 401!
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(createJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "carol.swan.place",
+                    "email": "carol@example.com",
+                    "password": "password-12345",
+                    "inviteCode": validInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .unauthorized)
+            }
+
+            // Duplicate DID with fresh JWT -> 400 AlreadyExists!
+            let secondInvite = try await mintInvite(in: harness)
+            let dupJWT = try await ServiceJWT.mint(
+                issuer: oldIdentity.did,
+                audience: Self.serviceDID,
+                lexiconMethod: "com.atproto.server.createAccount",
+                signer: oldIdentity.signingKey
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(dupJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "carol2.swan.place",
+                    "email": "carol2@example.com",
+                    "password": "password-12345",
+                    "inviteCode": secondInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "AlreadyExists")
+            }
+
+            // Reusing already-redeemed invite for a DIFFERENT DID -> 400 InvalidInviteCode!
+            let daveIdentity = try await createOldAccountIdentityK256(
+                handle: "dave.bsky.social",
+                in: harness.plcClient
+            )
+            let daveJWT = try await ServiceJWT.mint(
+                issuer: daveIdentity.did,
+                audience: Self.serviceDID,
+                lexiconMethod: "com.atproto.server.createAccount",
+                signer: daveIdentity.signingKey
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(daveJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": daveIdentity.did,
+                    "handle": "dave.swan.place",
+                    "email": "dave@example.com",
+                    "password": "password-12345",
+                    "inviteCode": validInvite,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "InvalidInviteCode")
+            }
+
+            // 8. Corrupt CAR & wrong-DID CAR rejected on importRepo with 400 InvalidRequest
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.ipld.car",
+                    .contentLength: "16",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: Data(repeating: 0xFF, count: 16))
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "InvalidRequest")
+            }
+
+            let wrongDIDCAR = try await buildSourceCAR(
+                did: daveIdentity.did,
+                signingKey: daveIdentity.signingKey,
+                avatarBytes: Data("a".utf8),
+                imageBytes: Data("b".utf8)
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.ipld.car",
+                    .contentLength: String(wrongDIDCAR.carBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: wrongDIDCAR.carBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "InvalidRequest")
+            }
+
+            // 9. submitPlcOperation rejects bad endpoint, missing atproto_kem, missing Swan rotation key, or forged sig
+            var recRotationKeys: [String] = []
+            var recMethods: [String: String] = [:]
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.getRecommendedDidCredentials",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                recRotationKeys = try XCTUnwrap(json["rotationKeys"] as? [String])
+                recMethods = try XCTUnwrap(json["verificationMethods"] as? [String: String])
+            }
+
+            let badEndpointOp = try await PLCOperationCodec.sign(
+                .regular(try PLCUnsignedRegularOperation(
+                    rotationKeys: recRotationKeys,
+                    verificationMethods: recMethods,
+                    alsoKnownAs: ["at://carol.swan.place"],
+                    services: ["atproto_pds": PLCService(type: "AtprotoPersonalDataServer", endpoint: "https://evil.example")],
+                    prev: oldIdentity.genesisCID
+                )),
+                with: oldIdentity.rotationKey
+            )
+            let missingKEMOp = try await PLCOperationCodec.sign(
+                .regular(try PLCUnsignedRegularOperation(
+                    rotationKeys: recRotationKeys,
+                    verificationMethods: ["atproto": try XCTUnwrap(recMethods["atproto"])],
+                    alsoKnownAs: ["at://carol.swan.place"],
+                    services: ["atproto_pds": PLCService(type: "AtprotoPersonalDataServer", endpoint: "https://swan.place")],
+                    prev: oldIdentity.genesisCID
+                )),
+                with: oldIdentity.rotationKey
+            )
+            let missingSwanRotationOp = try await PLCOperationCodec.sign(
+                .regular(try PLCUnsignedRegularOperation(
+                    rotationKeys: [attackerKey.didKey],
+                    verificationMethods: recMethods,
+                    alsoKnownAs: ["at://carol.swan.place"],
+                    services: ["atproto_pds": PLCService(type: "AtprotoPersonalDataServer", endpoint: "https://swan.place")],
+                    prev: oldIdentity.genesisCID
+                )),
+                with: oldIdentity.rotationKey
+            )
+            let forgedSigOp = try await PLCOperationCodec.sign(
+                .regular(try PLCUnsignedRegularOperation(
+                    rotationKeys: recRotationKeys,
+                    verificationMethods: recMethods,
+                    alsoKnownAs: ["at://carol.swan.place"],
+                    services: ["atproto_pds": PLCService(type: "AtprotoPersonalDataServer", endpoint: "https://swan.place")],
+                    prev: oldIdentity.genesisCID
+                )),
+                with: attackerKey
+            )
+
+            for badOp in [badEndpointOp, missingKEMOp, missingSwanRotationOp, forgedSigOp] {
+                let opObj = try JSONSerialization.jsonObject(with: try badOp.canonicalJSON)
+                try await client.execute(
+                    uri: "/xrpc/com.atproto.identity.submitPlcOperation",
+                    method: .post,
+                    headers: [
+                        .contentType: "application/json",
+                        .authorization: "Bearer \(accessJWT)",
+                    ],
+                    body: try self.jsonBody(["operation": opObj])
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    let json = try self.decodeJSON(response.body)
+                    XCTAssertEqual(json["error"] as? String, "InvalidRequest")
+                }
+            }
+            let submits = await harness.plcClient.submitCount()
+            XCTAssertEqual(submits, 0, "invalid PLC ops must never be forwarded to plc.directory")
+
+            // 10. activateAccount before PLC cutover -> 400 InvalidRequest, account stays deactivated!
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.activateAccount",
+                method: .post,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "InvalidRequest")
+            }
+            let carolAccount = try await harness.control.account(did: oldIdentity.did)
+            XCTAssertEqual(carolAccount?.status, .deactivated)
+
+            // 11. getServiceAuth rejected while account is deactivated (never invokes issuer)
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.getServiceAuth?aud=did:web:appview.example&lxm=app.bsky.feed.getTimeline",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "ExpiredToken")
+            }
+            XCTAssertEqual(harness.serviceAuthIssuer.callCount, 0)
+        }
+    }
+}

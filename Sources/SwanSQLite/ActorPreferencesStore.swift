@@ -47,6 +47,18 @@ extension SQLiteControlDatabase: ActorPreferencesStore {
     }
 
     public func setActorPreferences(did: String, json: Data) async throws {
+        try await writeActorPreferences(did: did, json: json, allowDeactivated: false)
+    }
+
+    public func setMigratingActorPreferences(did: String, json: Data) async throws {
+        try await writeActorPreferences(did: did, json: json, allowDeactivated: true)
+    }
+
+    private func writeActorPreferences(
+        did: String,
+        json: Data,
+        allowDeactivated: Bool
+    ) async throws {
         guard AccountControlIdentifiers.isDID(did) else {
             throw AccountControlStoreError.invalidInput
         }
@@ -57,6 +69,9 @@ extension SQLiteControlDatabase: ActorPreferencesStore {
         guard now >= 0 else {
             throw AccountControlStoreError.invalidInput
         }
+        let statusClause = allowDeactivated
+            ? "account.status IN ('active', 'deactivated')"
+            : "account.status = 'active'"
         try await withConnectionGate {
             try await transaction {
                 let written = try await connection.query(
@@ -64,7 +79,7 @@ extension SQLiteControlDatabase: ActorPreferencesStore {
                     INSERT INTO actor_preferences(did, preferences_json, updated_at)
                     SELECT account.did, ?, ?
                     FROM accounts AS account
-                    WHERE account.did = ? AND account.status = 'active'
+                    WHERE account.did = ? AND \(statusClause)
                     ON CONFLICT(did) DO UPDATE SET
                         preferences_json = excluded.preferences_json,
                         updated_at = excluded.updated_at

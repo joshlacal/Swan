@@ -119,3 +119,21 @@ public protocol LegacySessionStore: Sendable {
     /// Drops every token row that expired before `now`.
     func pruneLegacySessions(now: Date) async throws
 }
+
+/// Optional durable extension for issuing full-access legacy sessions for a
+/// `deactivated` migrating account. Separated so ordinary `LegacySessionStore`
+/// callers and test doubles keep the active-only contract.
+public protocol MigrationLegacySessionStore: LegacySessionStore {
+    /// Opens a full-access (`appPasswordID == nil`) legacy session family for
+    /// an account in `active` or `deactivated` status. Rejects any other status
+    /// (`takendown`, `suspended`, `deleting`, `deleted`, etc.).
+    func createMigrationLegacySessionFamily(
+        familyID: String,
+        did: String,
+        accessDigest: Data,
+        accessExpiresAt: Date,
+        refreshDigest: Data,
+        refreshExpiresAt: Date,
+        now: Date
+    ) async throws
+}

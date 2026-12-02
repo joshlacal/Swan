@@ -310,99 +310,93 @@ extension SQLiteAccountDatabase {
                 }
                 // Split deliberately: a single compound guard here is what made
                 // the 2026-08-12 outage undiagnosable from the journal.
-                guard identityRows.count == 1, let identityRow else {
-                    throw PublicRepositoryReadError.unavailable(
-                        reason: .identityRowCount
-                    )
-                }
-                guard try publicReadRequiredInteger(
-                    identityRow, "stage", reason: .identityFactsMalformed
-                )
-                    == PLCAccountPreparationStage.submitted.rawValue else {
-                    throw PublicRepositoryReadError.unavailable(
-                        reason: .identityStageNotSubmitted
-                    )
-                }
-                guard let storedGenesisCID,
-                      account.publicGenesisCommitCID == storedGenesisCID else {
-                    throw PublicRepositoryReadError.unavailable(
-                        reason: .genesisCIDMismatch
-                    )
-                }
-                guard let signingKey = account.signingKey,
-                      let rotationKey = account.rotationKey else {
-                    throw PublicRepositoryReadError.unavailable(
-                        reason: .missingKeyMaterial
-                    )
-                }
-                let plcHandle = try publicReadRequiredText(
-                    identityRow, "canonical_handle",
-                    reason: .identityFactsMalformed
-                )
-                let signingDIDKey = try publicReadRequiredText(
-                    identityRow, "operation_signing_did_key",
-                    reason: .identityFactsMalformed
-                )
-                let genesisOperationCID = try identityVerifier.verifyGenesis(
-                    facts: PublicPLCGenesisFacts(
-                        signingDIDKey: signingDIDKey,
-                    rotationDIDKey: try publicReadRequiredText(
-                        identityRow, "operation_rotation_did_key",
-                        reason: .identityFactsMalformed
-                    ),
-                    canonicalHandle: plcHandle,
-                    pdsOrigin: try publicReadRequiredText(
-                        identityRow, "pds_origin",
-                        reason: .identityFactsMalformed
-                    ),
-                    signature: try publicReadRequiredText(
-                        identityRow, "operation_signature",
-                        reason: .identityFactsMalformed
-                    ),
-                    kemDIDKey: identityRow.column("operation_kem_did_key")?.string
-                    ),
-                    expectedDID: account.did
-                )
-                let history = try await publicPLCOperationHistoryWithoutGate()
                 let identity: PublicRepositoryReadIdentity
-                if history.isEmpty {
-                    guard signingKey.reference == storedSigningReference,
-                          rotationKey.reference == storedRotationReference else {
-                        throw PublicRepositoryReadError.unavailable(reason: .keyReferenceMismatch)
-                    }
-                    identity = try PublicRepositoryReadIdentity(
-                        canonicalHandle: plcHandle,
-                        pdsOrigin: try publicReadRequiredText(
-                            identityRow, "pds_origin",
-                            reason: .identityFactsMalformed
-                        ),
-                        signingDIDKey: signingDIDKey,
-                        handleIsCorrect: plcHandle == account.canonicalHandle,
-                        preparationRequestID: try publicReadRequiredText(
-                            identityRow, "request_id",
-                            reason: .identityFactsMalformed
-                        ),
-                        genesisOperationCID: genesisOperationCID
+                if identityRows.isEmpty {
+                    // Check for an inbound-migrated `did:plc:` identity journal.
+                    // Mutually exclusive with `plc_account_preparation_journal`;
+                    // still requires full cryptographic PLC audit verification
+                    // from genesis through Swan's adopted signing/rotation keys.
+                    let migratedRows = try await connection.query(
+                        """
+                        SELECT request_id, genesis_operation_cid, adopted_sequence,
+                               canonical_handle, pds_origin,
+                               signing_key_reference, rotation_key_reference,
+                               public_genesis_commit_cid, stage
+                        FROM plc_migrated_identity_journal
+                        """
                     )
-                } else {
+                    guard migratedRows.count == 1, let migratedRow = migratedRows.first else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .identityRowCount
+                        )
+                    }
+                    guard try publicReadRequiredInteger(
+                        migratedRow, "stage", reason: .identityFactsMalformed
+                    ) == PLCAccountPreparationStage.submitted.rawValue else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .identityStageNotSubmitted
+                        )
+                    }
+                    let migratedGenesisCommitCID = try publicReadRequiredText(
+                        migratedRow, "public_genesis_commit_cid",
+                        reason: .identityFactsMalformed
+                    )
+                    guard account.publicGenesisCommitCID == migratedGenesisCommitCID else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .genesisCIDMismatch
+                        )
+                    }
+                    guard let signingKey = account.signingKey,
+                          let rotationKey = account.rotationKey else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .missingKeyMaterial
+                        )
+                    }
+                    let migratedSigningRef = try publicReadRequiredText(
+                        migratedRow, "signing_key_reference",
+                        reason: .identityFactsMalformed
+                    )
+                    let migratedRotationRef = try publicReadRequiredText(
+                        migratedRow, "rotation_key_reference",
+                        reason: .identityFactsMalformed
+                    )
+                    let migratedGenesisOpCID = try publicReadRequiredText(
+                        migratedRow, "genesis_operation_cid",
+                        reason: .identityFactsMalformed
+                    )
+                    let adoptedSequence = try publicReadRequiredInteger(
+                        migratedRow, "adopted_sequence",
+                        reason: .identityFactsMalformed
+                    )
+                    let history = try await publicPLCOperationHistoryWithoutGate()
+                    guard !history.isEmpty else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .identityFactsMalformed
+                        )
+                    }
                     guard let historyVerifier = identityVerifier
                         as? any PublicPLCIdentityVerifying else {
-                        throw PublicRepositoryReadError.unavailable(reason: .historyVerifierUnavailable)
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .historyVerifierUnavailable
+                        )
                     }
-                    let terminal = try historyVerifier.verifyIdentityHistory(
+                    let terminal = try historyVerifier.verifyMigratedIdentityHistory(
                         history,
+                        adoptedSequence: adoptedSequence,
                         expectedDID: account.did
                     )
-                    guard storedSigningReference == "account-signing:1",
-                          storedRotationReference == "account-rotation:1",
-                          terminal.genesisOperationCID == genesisOperationCID,
+                    guard migratedSigningRef == "account-signing:1",
+                          migratedRotationRef == "account-rotation:1",
+                          terminal.genesisOperationCID == migratedGenesisOpCID,
                           signingKey.generation == terminal.keyGeneration,
                           rotationKey.generation == terminal.keyGeneration,
                           signingKey.reference
                             == "\(signingKey.purpose.rawValue):\(terminal.keyGeneration)",
                           rotationKey.reference
                             == "\(rotationKey.purpose.rawValue):\(terminal.keyGeneration)" else {
-                        throw PublicRepositoryReadError.unavailable(reason: .terminalIdentityMismatch)
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .terminalIdentityMismatch
+                        )
                     }
                     identity = try PublicRepositoryReadIdentity(
                         canonicalHandle: terminal.canonicalHandle,
@@ -410,12 +404,119 @@ extension SQLiteAccountDatabase {
                         signingDIDKey: terminal.signingDIDKey,
                         handleIsCorrect: terminal.canonicalHandle == account.canonicalHandle,
                         preparationRequestID: try publicReadRequiredText(
-                            identityRow, "request_id",
+                            migratedRow, "request_id",
                             reason: .identityFactsMalformed
                         ),
                         genesisOperationCID: terminal.genesisOperationCID,
                         terminalOperationCID: terminal.terminalOperationCID
                     )
+                } else {
+                    guard identityRows.count == 1, let identityRow else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .identityRowCount
+                        )
+                    }
+                    guard try publicReadRequiredInteger(
+                        identityRow, "stage", reason: .identityFactsMalformed
+                    )
+                        == PLCAccountPreparationStage.submitted.rawValue else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .identityStageNotSubmitted
+                        )
+                    }
+                    guard let storedGenesisCID,
+                          account.publicGenesisCommitCID == storedGenesisCID else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .genesisCIDMismatch
+                        )
+                    }
+                    guard let signingKey = account.signingKey,
+                          let rotationKey = account.rotationKey else {
+                        throw PublicRepositoryReadError.unavailable(
+                            reason: .missingKeyMaterial
+                        )
+                    }
+                    let plcHandle = try publicReadRequiredText(
+                        identityRow, "canonical_handle",
+                        reason: .identityFactsMalformed
+                    )
+                    let signingDIDKey = try publicReadRequiredText(
+                        identityRow, "operation_signing_did_key",
+                        reason: .identityFactsMalformed
+                    )
+                    let genesisOperationCID = try identityVerifier.verifyGenesis(
+                        facts: PublicPLCGenesisFacts(
+                            signingDIDKey: signingDIDKey,
+                        rotationDIDKey: try publicReadRequiredText(
+                            identityRow, "operation_rotation_did_key",
+                            reason: .identityFactsMalformed
+                        ),
+                        canonicalHandle: plcHandle,
+                        pdsOrigin: try publicReadRequiredText(
+                            identityRow, "pds_origin",
+                            reason: .identityFactsMalformed
+                        ),
+                        signature: try publicReadRequiredText(
+                            identityRow, "operation_signature",
+                            reason: .identityFactsMalformed
+                        ),
+                        kemDIDKey: identityRow.column("operation_kem_did_key")?.string
+                        ),
+                        expectedDID: account.did
+                    )
+                    let history = try await publicPLCOperationHistoryWithoutGate()
+                    if history.isEmpty {
+                        guard signingKey.reference == storedSigningReference,
+                              rotationKey.reference == storedRotationReference else {
+                            throw PublicRepositoryReadError.unavailable(reason: .keyReferenceMismatch)
+                        }
+                        identity = try PublicRepositoryReadIdentity(
+                            canonicalHandle: plcHandle,
+                            pdsOrigin: try publicReadRequiredText(
+                                identityRow, "pds_origin",
+                                reason: .identityFactsMalformed
+                            ),
+                            signingDIDKey: signingDIDKey,
+                            handleIsCorrect: plcHandle == account.canonicalHandle,
+                            preparationRequestID: try publicReadRequiredText(
+                                identityRow, "request_id",
+                                reason: .identityFactsMalformed
+                            ),
+                            genesisOperationCID: genesisOperationCID
+                        )
+                    } else {
+                        guard let historyVerifier = identityVerifier
+                            as? any PublicPLCIdentityVerifying else {
+                            throw PublicRepositoryReadError.unavailable(reason: .historyVerifierUnavailable)
+                        }
+                        let terminal = try historyVerifier.verifyIdentityHistory(
+                            history,
+                            expectedDID: account.did
+                        )
+                        guard storedSigningReference == "account-signing:1",
+                              storedRotationReference == "account-rotation:1",
+                              terminal.genesisOperationCID == genesisOperationCID,
+                              signingKey.generation == terminal.keyGeneration,
+                              rotationKey.generation == terminal.keyGeneration,
+                              signingKey.reference
+                                == "\(signingKey.purpose.rawValue):\(terminal.keyGeneration)",
+                              rotationKey.reference
+                                == "\(rotationKey.purpose.rawValue):\(terminal.keyGeneration)" else {
+                            throw PublicRepositoryReadError.unavailable(reason: .terminalIdentityMismatch)
+                        }
+                        identity = try PublicRepositoryReadIdentity(
+                            canonicalHandle: terminal.canonicalHandle,
+                            pdsOrigin: terminal.pdsOrigin,
+                            signingDIDKey: terminal.signingDIDKey,
+                            handleIsCorrect: terminal.canonicalHandle == account.canonicalHandle,
+                            preparationRequestID: try publicReadRequiredText(
+                                identityRow, "request_id",
+                                reason: .identityFactsMalformed
+                            ),
+                            genesisOperationCID: terminal.genesisOperationCID,
+                            terminalOperationCID: terminal.terminalOperationCID
+                        )
+                    }
                 }
                 guard let repositoryAuthenticator = identityVerifier
                     as? any PublicPLCRepositoryAuthenticating else {

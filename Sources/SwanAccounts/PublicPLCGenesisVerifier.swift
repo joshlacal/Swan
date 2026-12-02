@@ -136,6 +136,145 @@ extension SwanPublicPLCGenesisVerifier: PublicPLCIdentityVerifying {
             keyGeneration: generation
         )
     }
+
+    /// Verifies a full active PLC chain for an inbound-migrated `did:plc:`
+    /// identity. Unlike `verifyIdentityHistory`, entry 0 may be a legacy
+    /// `create` or multi-key `secp256k1` genesis operation produced by a
+    /// foreign PDS, and pre-adoption entries (`1 ..< adoptedSequence`) are
+    /// authenticated against their parent rotation keys without asserting Swan
+    /// key-generation transitions until `adoptedSequence`.
+    public func verifyMigratedIdentityHistory(
+        _ history: [PublicPLCOperationHistoryEntry],
+        adoptedSequence: Int,
+        expectedDID: String
+    ) throws -> PublicPLCIdentityState {
+        guard !history.isEmpty,
+              adoptedSequence >= 1,
+              adoptedSequence <= history.count else {
+            throw SwanError.unavailable("migrated PLC identity history is invalid")
+        }
+        guard (try? AccountIdentifiers.validateDID(expectedDID)) != nil,
+              expectedDID.hasPrefix("did:plc:") else {
+            throw SwanError.invalidIdentifier("canonical did:plc")
+        }
+
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        var previousDate: Date?
+        var previousCID: String?
+        var auditEntries: [PLCAuditEntry] = []
+        auditEntries.reserveCapacity(history.count)
+        var operations: [PLCSignedOperation] = []
+        operations.reserveCapacity(history.count)
+
+        for (index, entry) in history.enumerated() {
+            guard previousDate.map({ entry.createdAt >= $0 }) ?? true else {
+                throw SwanError.unauthorized("PLC identity history is out of order")
+            }
+            let canonicalOperation = try PLCOperationCodec.decodeSignedJSON(
+                entry.canonicalJSON
+            )
+            let canonicalJSON = try canonicalOperation.canonicalJSON
+            guard entry.canonicalJSON == canonicalJSON else {
+                throw SwanError.unauthorized("PLC operation is not canonical")
+            }
+            guard try canonicalOperation.cid.string == entry.cid,
+                  canonicalOperation.prev == entry.previousCID else {
+                throw SwanError.unauthorized("PLC operation history CID binding is invalid")
+            }
+            guard !canonicalOperation.isTombstone else {
+                throw SwanError.unauthorized("PLC tombstone cannot serve a public repository")
+            }
+            if index == 0 {
+                guard entry.previousCID == nil else {
+                    throw SwanError.unauthorized("PLC genesis history entry is invalid")
+                }
+            } else {
+                guard let previousCID, entry.previousCID == previousCID else {
+                    throw SwanError.unauthorized("PLC history chain link is invalid")
+                }
+            }
+            auditEntries.append(PLCAuditEntry(
+                did: expectedDID,
+                operation: canonicalOperation,
+                cid: entry.cid,
+                nullified: false,
+                createdAt: isoFormatter.string(from: entry.createdAt)
+            ))
+            operations.append(canonicalOperation)
+            previousDate = entry.createdAt
+            previousCID = entry.cid
+        }
+
+        // Full cryptographic verification from genesis DID derivation through
+        // every rotation signature in the chain (supports legacy `create`,
+        // `secp256k1`, P-256, and multi-key rotation sets).
+        let verifiedLog = try PLCAuditLogVerifier.verify(auditEntries, did: expectedDID)
+        guard verifiedLog.activeEntries.count == history.count,
+              !verifiedLog.isTombstoned,
+              let documentData = verifiedLog.documentData else {
+            throw SwanError.unauthorized("PLC migrated identity audit chain is invalid")
+        }
+
+        // Enforce Swan key-generation continuity from the adoption point onward.
+        let adoptedIndex = adoptedSequence - 1
+        guard history[adoptedIndex].signingKeyGeneration == 1,
+              history[adoptedIndex].rotationKeyGeneration == 1 else {
+            throw SwanError.unauthorized("PLC adopted entry must bind Swan key generation 1")
+        }
+        if adoptedIndex + 1 < history.count {
+            for index in (adoptedIndex + 1) ..< history.count {
+                let entry = history[index]
+                let previous = history[index - 1]
+                guard entry.signingKeyGeneration == entry.rotationKeyGeneration else {
+                    throw SwanError.unauthorized("PLC post-adoption key generation mismatch")
+                }
+                if entry.signingKeyGeneration == previous.signingKeyGeneration {
+                    guard let currentDoc = operations[index].documentData(did: expectedDID),
+                          let previousDoc = operations[index - 1].documentData(did: expectedDID),
+                          currentDoc.atprotoSigningKey == previousDoc.atprotoSigningKey,
+                          currentDoc.rotationKeys == previousDoc.rotationKeys else {
+                        throw SwanError.unauthorized(
+                            "PLC identity update changed keys without advancing generation"
+                        )
+                    }
+                } else {
+                    guard previous.signingKeyGeneration < UInt64.max,
+                          entry.signingKeyGeneration == previous.signingKeyGeneration + 1 else {
+                        throw SwanError.unauthorized("PLC rotation generation is invalid")
+                    }
+                }
+            }
+        }
+
+        guard let signingDIDKey = documentData.atprotoSigningKey,
+              PLCDIDKeyCodec.isCanonical(signingDIDKey),
+              documentData.rotationKeys.count >= 1,
+              documentData.rotationKeys.allSatisfy({ PLCDIDKeyCodec.isCanonical($0) }),
+              let rotationDIDKey = documentData.rotationKeys.first,
+              let rawHandle = documentData.handle,
+              let handle = try? AccountIdentifiers.canonicalHandle(rawHandle),
+              handle == rawHandle,
+              let endpoint = documentData.pdsEndpoint,
+              let originURL = URL(string: endpoint) else {
+            throw SwanError.unauthorized("PLC migrated terminal identity is incomplete")
+        }
+        let origin = try PLCATProfile.canonicalPDSOrigin(originURL)
+        let generation = history.last?.signingKeyGeneration ?? 0
+        guard generation > 0 else {
+            throw SwanError.unauthorized("PLC terminal key generation is invalid")
+        }
+        return try PublicPLCIdentityState(
+            genesisOperationCID: history[0].cid,
+            terminalOperationCID: verifiedLog.head.cid,
+            canonicalHandle: handle,
+            pdsOrigin: origin,
+            signingDIDKey: signingDIDKey,
+            rotationDIDKey: rotationDIDKey,
+            keyGeneration: generation
+        )
+    }
 }
 
 extension SwanPublicPLCGenesisVerifier: PublicPLCRepositoryAuthenticating {
