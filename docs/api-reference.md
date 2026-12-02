@@ -207,13 +207,13 @@ instead; see the account portal REST API section.
 - **Authentication**: None for standard signup (governed by signup policy: `closed`, `inviteRequired`, or `openProtected`), or `Authorization: Bearer <service-auth-jwt>` for **inbound PDS migration** when `--enable-inbound-migration` is enabled.
 - **Request Body**: JSON object `{ "handle": "...", "password": "...", "email": "...", "inviteCode": "...", "did": "did:...", "turnstileToken": "..." }`.
 - **Standard Signup Returns**: JSON object `{ "did": "did:...", "handle": "...", "accessJwt": "", "refreshJwt": "" }`.
-- **Inbound Migration (`did` + Bearer service-auth JWT)**: Requires `--enable-inbound-migration` and a valid invite code (even when `--signup-policy closed`). Cryptographically verifies the caller's service-auth JWT (`iss == did`, `aud == <server DID>`, `lxm == "com.atproto.server.createAccount"`, single-use `jti`) against the existing DID's resolved `#atproto` verification method, creates the account in `.deactivated` state, provisions fresh Swan signing, rotation, and `#atproto_kem` keys, and returns `{ "did": "did:...", "handle": "...", "accessJwt": "...", "refreshJwt": "..." }`.
+- **Inbound Migration (`did` + Bearer service-auth JWT)**: Requires `--enable-inbound-migration` and a valid invite code (even when `--signup-policy closed`). Accepts existing `did:plc:` accounts (non-`did:plc:` DIDs are rejected with `400 InvalidRequest` before provisioning or consuming an invite), cryptographically verifies the caller's service-auth JWT (`iss == did`, `aud == <server DID>`, `lxm == "com.atproto.server.createAccount"`, single-use `jti`) against the existing DID's resolved `#atproto` verification method, creates the account in `.deactivated` state, provisions fresh Swan signing, rotation, and `#atproto_kem` keys, and returns `{ "did": "did:...", "handle": "...", "accessJwt": "...", "refreshJwt": "..." }`.
 
 ---
 
 ### Inbound PDS migration (`--enable-inbound-migration`)
 
-When `swan serve` is started with `--enable-inbound-migration` (which requires `--enable-legacy-sessions`, an invite HMAC secret, and an account KEK), Swan mounts the exact AT Protocol inbound migration XRPC surface used by tools such as PDS MOOver (`pdsmoover.com/moover`), while keeping all other routes closed unless explicitly enabled.
+When `swan serve` is started with `--enable-inbound-migration` (which requires `--enable-legacy-sessions`, `--enable-public-repository-mutations`, an invite HMAC secret, and an account KEK), Swan mounts the exact AT Protocol inbound migration XRPC surface used by tools such as PDS MOOver (`pdsmoover.com/moover`), while keeping all other routes closed unless explicitly enabled.
 
 Migrating accounts start in `.deactivated` state. Public reads (`getRecord`, `describeRepo`, `sync.getRepo`, `sync.getBlob`), public write mutations (`createRecord`, `putRecord`, `deleteRecord`, `applyWrites`), `getServiceAuth`, app passwords, and OAuth remain denied until `activateAccount` succeeds. During migration, full-access account-password Bearer sessions for a `.deactivated` account are admitted only on `createSession`, `refreshSession`, `getSession`, `checkAccountStatus`, `importRepo`, `listMissingBlobs`, `uploadBlob`, `putPreferences`, `getPreferences`, `getRecommendedDidCredentials`, `submitPlcOperation`, `activateAccount`, `com.atproto.space.importSpaceMeta`, and `com.atproto.space.importRepo`.
 
@@ -251,7 +251,7 @@ Operators mint single-use or multi-use invite codes offline with `swan account c
 #### `com.atproto.server.activateAccount`
 - **Method**: `POST`
 - **Authentication**: Full-access Legacy Bearer JWT (account may be `.deactivated` or already `.active` for idempotent retry).
-- **Behavior**: Verifies that the account's live DID document (`did:plc:` via verified audit log, or `did:web:` via SSRF-pinned HTTPS fetch) points `#atproto_pds` to Swan's public origin and matches Swan's provisioned `#atproto` signing key, and that the imported public repository is readable. Persists the verified migrated PLC audit chain (for `did:plc:`), promotes the account from `.deactivated` to `.active`, installs its public-read projection, and emits `#identity`, `#account` (`active: true`), and `#sync` firehose events.
+- **Behavior**: Verifies that the `did:plc:` account's live PLC audit log points `#atproto_pds` to Swan's public origin and matches Swan's provisioned `#atproto` signing key (and `#atproto_kem` when provisioned), and that the imported public repository is readable. Persists the verified migrated PLC audit chain, promotes the account from `.deactivated` to `.active`, installs its public-read projection, and emits `#identity`, `#account` (`active: true`), and `#sync` firehose events (idempotently resuming emission on retry if a prior attempt interrupted after transitioning to `.active`).
 - **Returns**: 200 OK empty response.
 
 #### `com.atproto.server.requestPasswordReset`

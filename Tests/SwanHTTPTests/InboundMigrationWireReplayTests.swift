@@ -190,6 +190,92 @@ private final class WireReplayServiceAuthIssuer: SwanProxyServiceTokenIssuing, @
     }
 }
 
+private final class FailingOnceLifecycleEmitter: PublicLifecycleEventEmitting, @unchecked Sendable {
+    private let underlying: any PublicLifecycleEventEmitting
+    private let state = NIOLockedValueBox<(remainingFailures: Int, attempts: Int)>((1, 0))
+
+    init(underlying: any PublicLifecycleEventEmitting, failCount: Int = 1) {
+        self.underlying = underlying
+        state.withLockedValue { $0 = (failCount, 0) }
+    }
+
+    var attempts: Int {
+        state.withLockedValue { $0.attempts }
+    }
+
+    func emitActivation(
+        did: String,
+        operationID: String,
+        plcOperationCID: String,
+        handle: String?,
+        materialTime: Date,
+        now: Date
+    ) async throws {
+        let shouldFail: Bool = state.withLockedValue { s in
+            s.attempts += 1
+            if s.remainingFailures > 0 {
+                s.remainingFailures -= 1
+                return true
+            }
+            return false
+        }
+        if shouldFail {
+            throw SwanError.unavailable("injected activation emission failure")
+        }
+        try await underlying.emitActivation(
+            did: did,
+            operationID: operationID,
+            plcOperationCID: plcOperationCID,
+            handle: handle,
+            materialTime: materialTime,
+            now: now
+        )
+    }
+
+    func emitRotationIdentity(
+        did: String,
+        plcOperationCID: String,
+        handle: String?,
+        materialTime: Date,
+        now: Date
+    ) async throws {
+        try await underlying.emitRotationIdentity(
+            did: did,
+            plcOperationCID: plcOperationCID,
+            handle: handle,
+            materialTime: materialTime,
+            now: now
+        )
+    }
+
+    func emitReactivationSync(did: String, operationID: String, now: Date) async throws {
+        try await underlying.emitReactivationSync(did: did, operationID: operationID, now: now)
+    }
+
+    func emitManualSync(did: String, requestUUID: String, now: Date) async throws {
+        try await underlying.emitManualSync(did: did, requestUUID: requestUUID, now: now)
+    }
+}
+
+private final class DataCARByteSource: PublicRepositoryCARByteSource, @unchecked Sendable {
+    private let state: NIOLockedValueBox<(data: Data, offset: Int)>
+
+    init(data: Data) {
+        self.state = NIOLockedValueBox((data, 0))
+    }
+
+    func read(maximumBytes: Int) async throws -> Data? {
+        guard maximumBytes > 0 else { return Data() }
+        return state.withLockedValue { s in
+            guard s.offset < s.data.count else { return nil }
+            let end = min(s.data.count, s.offset + maximumBytes)
+            let slice = s.data.subdata(in: s.offset ..< end)
+            s.offset = end
+            return slice
+        }
+    }
+}
+
 // MARK: - Wire-Replay & Security Test Suite
 
 final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
@@ -227,7 +313,8 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
 
     private func makeHarness(
         existingRoot: URL? = nil,
-        existingPLC: MockMigrationPLCClient? = nil
+        existingPLC: MockMigrationPLCClient? = nil,
+        lifecycleEmitterFactory: ((SQLiteControlDatabase, SQLitePreMigratedAccountDirectory) -> any PublicLifecycleEventEmitting)? = nil
     ) async throws -> Harness {
         let root: URL
         if let existingRoot {
@@ -326,7 +413,8 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
                 secret: try SignupSecret(Data(repeating: 0x6F, count: 32))
             )
             let plcClient = existingPLC ?? MockMigrationPLCClient()
-            let lifecycleEmitter = SQLitePublicLifecycleEmitter(control: control, accounts: directory)
+            let lifecycleEmitter: any PublicLifecycleEventEmitting = lifecycleEmitterFactory?(control, directory)
+                ?? SQLitePublicLifecycleEmitter(control: control, accounts: directory)
 
             let inboundMigrationXRPC = try SwanInboundMigrationXRPCServer(
                 serviceDID: Self.serviceDID,
@@ -1886,6 +1974,383 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(json["error"] as? String, "ExpiredToken")
             }
             XCTAssertEqual(harness.serviceAuthIssuer.callCount, 0)
+        }
+    }
+
+    // MARK: - Test 4: Codex Audit Regression Invariants
+
+    func testCodexSecurityAndReliabilityInvariants() async throws {
+        // Covers:
+        // (1) P1: Private Space-only blobs are NEVER promoted to public by importRepo
+        //     without an explicit public uploadBlob (anonymous sync.getBlob stays denied).
+        // (2) P1: did:web inbound migration is rejected upfront (400 InvalidRequest)
+        //     before provisioning an account or consuming the invite code.
+        // (3) P2: activateAccount retry after a post-.active emitter failure resumes
+        //     idempotent #identity + #account + #sync emission without conflicting.
+        // (4) P2: Concurrent repository head change between signing and commit is
+        //     fenced with .concurrentHeadChange without clobbering the newer head.
+        let failingEmitterBox = NIOLockedValueBox<FailingOnceLifecycleEmitter?>(nil)
+        let harness = try await makeHarness(
+            lifecycleEmitterFactory: { control, directory in
+                let real = SQLitePublicLifecycleEmitter(control: control, accounts: directory)
+                let wrapper = FailingOnceLifecycleEmitter(underlying: real, failCount: 1)
+                failingEmitterBox.withLockedValue { $0 = wrapper }
+                return wrapper
+            }
+        )
+        let cleanup = NIOLockedValueBox<Harness?>(harness)
+        addTeardownBlock {
+            if let h = cleanup.withLockedValue({ let v = $0; $0 = nil; return v }) {
+                await h.close()
+            }
+        }
+
+        let inviteCode = try await mintInvite(in: harness)
+        let oldIdentity = try await createOldAccountIdentityK256(
+            handle: "dana.bsky.social",
+            in: harness.plcClient
+        )
+
+        // Private Space bytes vs distinct public image bytes; the public CAR will
+        // intentionally reference the private Space blob CID WITHOUT uploading
+        // it publicly first.
+        let privateSpaceBlobBytes = Data("super-secret-space-only-blob-bytes".utf8)
+        let otherPublicImageBytes = Data("other-public-image-bytes-for-car-1".utf8)
+        let secondPublicImageBytes = Data("second-public-image-bytes-for-car-2".utf8)
+        let ownSpace = try SpaceURI(
+            authority: oldIdentity.did,
+            spaceType: "blue.catbird.private.notes",
+            skey: "3l99999999999"
+        )
+        let spaceArchives = try await buildSourceSpaceArchives(
+            ownerDID: oldIdentity.did,
+            space: ownSpace,
+            spaceBlobBytes: privateSpaceBlobBytes
+        )
+        let carReferencingPrivateSpaceBlob = try await buildSourceCAR(
+            did: oldIdentity.did,
+            signingKey: oldIdentity.signingKey,
+            avatarBytes: privateSpaceBlobBytes,
+            imageBytes: otherPublicImageBytes
+        )
+        let secondCAR = try await buildSourceCAR(
+            did: oldIdentity.did,
+            signingKey: oldIdentity.signingKey,
+            avatarBytes: privateSpaceBlobBytes,
+            imageBytes: secondPublicImageBytes
+        )
+
+        let app = harness.server.buildApplication(
+            logger: Logger(label: "InboundMigrationWireReplayTests.codex")
+        )
+        try await app.test(.live) { client in
+            // 1. did:web createAccount rejected upfront BEFORE consuming inviteCode!
+            let didWebServiceJWT = try await ServiceJWT.mint(
+                issuer: "did:web:example.com",
+                audience: Self.serviceDID,
+                lexiconMethod: "com.atproto.server.createAccount",
+                signer: oldIdentity.signingKey
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(didWebServiceJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": "did:web:example.com",
+                    "handle": "example.swan.place",
+                    "email": "web@example.com",
+                    "password": "WebPassword!2026",
+                    "inviteCode": inviteCode,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .badRequest)
+                let json = try self.decodeJSON(response.body)
+                XCTAssertEqual(json["error"] as? String, "InvalidRequest")
+            }
+            let didWebAccount = try await harness.control.account(did: "did:web:example.com")
+            XCTAssertNil(didWebAccount, "did:web must never provision an account row")
+
+            // 2. Same inviteCode is still unconsumed and succeeds for did:plc!
+            let createJWT = try await ServiceJWT.mint(
+                issuer: oldIdentity.did,
+                audience: Self.serviceDID,
+                lexiconMethod: "com.atproto.server.createAccount",
+                signer: oldIdentity.signingKey
+            )
+            var accessJWT = ""
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.createAccount",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(createJWT)",
+                ],
+                body: try self.jsonBody([
+                    "did": oldIdentity.did,
+                    "handle": "dana.swan.place",
+                    "email": "dana@example.com",
+                    "password": "DanaPassword!2026",
+                    "inviteCode": inviteCode,
+                ])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                accessJWT = try XCTUnwrap(json["accessJwt"] as? String)
+            }
+
+            // 3. Import Space meta + Space repo + upload Space blob FIRST so the
+            //    blob holds ONLY a `namespace_kind = 'space'` edge (NO staged/public edge).
+            try await client.execute(
+                uri: "/xrpc/com.atproto.space.importSpaceMeta",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.dasl.star",
+                    .contentLength: String(spaceArchives.metaSTAR.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: spaceArchives.metaSTAR)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.space.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.dasl.star",
+                    .contentLength: String(spaceArchives.repoSTAR.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: spaceArchives.repoSTAR)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.uploadBlob",
+                method: .post,
+                headers: [
+                    .contentType: "application/octet-stream",
+                    .contentLength: String(privateSpaceBlobBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: privateSpaceBlobBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            let loadedDB = try await harness.directory.migrationAccountDatabase(did: oldIdentity.did)
+            let migratingDB = try XCTUnwrap(loadedDB)
+            let preImportEdges = try await migratingDB.connection.query(
+                "SELECT namespace_kind FROM blob_namespace_references WHERE cid = ? ORDER BY namespace_kind",
+                [.text(spaceArchives.spaceBlobCID.string)]
+            )
+            XCTAssertEqual(
+                preImportEdges.compactMap { $0.column("namespace_kind")?.string },
+                ["space"],
+                "space blob must have only a private space edge before public importRepo"
+            )
+
+            // 4. Now importRepo a public CAR claiming that exact private Space CID!
+            //    MUST NOT promote the private Space blob to public!
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.importRepo",
+                method: .post,
+                headers: [
+                    .contentType: "application/vnd.ipld.car",
+                    .contentLength: String(carReferencingPrivateSpaceBlob.carBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: carReferencingPrivateSpaceBlob.carBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            let postImportEdges = try await migratingDB.connection.query(
+                "SELECT namespace_kind FROM blob_namespace_references WHERE cid = ? ORDER BY namespace_kind",
+                [.text(spaceArchives.spaceBlobCID.string)]
+            )
+            XCTAssertEqual(
+                postImportEdges.compactMap { $0.column("namespace_kind")?.string },
+                ["space"],
+                "importRepo MUST NOT promote a private-only Space blob into the public namespace"
+            )
+
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.listMissingBlobs",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                let json = try self.decodeJSON(response.body)
+                let blobs = try XCTUnwrap(json["blobs"] as? [[String: Any]])
+                XCTAssertTrue(
+                    blobs.contains(where: { $0["cid"] as? String == spaceArchives.spaceBlobCID.string }),
+                    "private-only Space blob must still be listed as missing for the public repo"
+                )
+            }
+
+            // 5. Cut over PLC and test crash-recovery activateAccount retry!
+            var recommended: [String: Any] = [:]
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.getRecommendedDidCredentials",
+                method: .get,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                recommended = try self.decodeJSON(response.body)
+            }
+            let rotationKeys = try XCTUnwrap(recommended["rotationKeys"] as? [String])
+            let alsoKnownAs = try XCTUnwrap(recommended["alsoKnownAs"] as? [String])
+            let verificationMethods = try XCTUnwrap(recommended["verificationMethods"] as? [String: String])
+            let servicesJSON = try XCTUnwrap(recommended["services"] as? [String: [String: String]])
+            let pdsEndpoint = try XCTUnwrap(servicesJSON["atproto_pds"]?["endpoint"])
+
+            let unsignedCutover = PLCUnsignedOperation.regular(try PLCUnsignedRegularOperation(
+                rotationKeys: rotationKeys + [oldIdentity.rotationKey.didKey],
+                verificationMethods: verificationMethods,
+                alsoKnownAs: alsoKnownAs,
+                services: ["atproto_pds": PLCService(type: "AtprotoPersonalDataServer", endpoint: pdsEndpoint)],
+                prev: oldIdentity.genesisCID
+            ))
+            let signedCutover = try await PLCOperationCodec.sign(
+                unsignedCutover,
+                with: oldIdentity.rotationKey
+            )
+            let opObj = try JSONSerialization.jsonObject(with: try signedCutover.canonicalJSON)
+            try await client.execute(
+                uri: "/xrpc/com.atproto.identity.submitPlcOperation",
+                method: .post,
+                headers: [
+                    .contentType: "application/json",
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: try self.jsonBody(["operation": opObj])
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+
+            // First activateAccount transitions durable status to .active, then
+            // hits the injected FailingOnceLifecycleEmitter error -> 503.
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.activateAccount",
+                method: .post,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .serviceUnavailable)
+            }
+            let activeAfterFailure = try await harness.control.account(did: oldIdentity.did)
+            XCTAssertEqual(activeAfterFailure?.status, .active)
+            let pendingBeforeRetry = try await harness.control.nextPendingLifecycleBatch(did: oldIdentity.did)
+            XCTAssertNil(pendingBeforeRetry, "lifecycle batch should not be present before retry")
+
+            // Retry activateAccount on already-.active account -> 200 OK AND
+            // resumes idempotent #identity + #account + #sync emission!
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.activateAccount",
+                method: .post,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            let pendingAfterRetry = try await harness.control.nextPendingLifecycleBatch(did: oldIdentity.did)
+            let batchAfterRetry = try XCTUnwrap(pendingAfterRetry)
+            XCTAssertEqual(Set(batchAfterRetry.items.map(\.kind)), [.identity, .account])
+            let loadedActiveDB = try await harness.directory.migrationAccountDatabase(did: oldIdentity.did)
+            let activeDB = try XCTUnwrap(loadedActiveDB)
+            let syncKindsAfterRetry = Set(try await activeDB.pendingPublicFirehoseOutbox().map(\.kind))
+            XCTAssertTrue(syncKindsAfterRetry.contains(.sync))
+
+            // Third activateAccount (after emission already completed) -> 200 OK, no extra emit call!
+            let attemptsBeforeThird = failingEmitterBox.withLockedValue { $0?.attempts ?? -1 }
+            XCTAssertEqual(attemptsBeforeThird, 2)
+            try await client.execute(
+                uri: "/xrpc/com.atproto.server.activateAccount",
+                method: .post,
+                headers: [.authorization: "Bearer \(accessJWT)"]
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            let attemptsAfterThird = failingEmitterBox.withLockedValue { $0?.attempts ?? -1 }
+            XCTAssertEqual(attemptsAfterThird, 2, "completed activation must not re-invoke emitter on subsequent retries")
+
+            // Even while active, anonymous sync.getBlob MUST STILL DENY the private-only Space blob!
+            try await client.execute(
+                uri: "/xrpc/com.atproto.sync.getBlob?did=\(oldIdentity.did)&cid=\(spaceArchives.spaceBlobCID.string)",
+                method: .get
+            ) { response in
+                XCTAssertNotEqual(response.status, .ok, "private Space blob must stay unreachable via anonymous sync.getBlob")
+            }
+
+            // Once explicitly uploaded via uploadBlob, it promotes to public AND retains its space edge!
+            try await client.execute(
+                uri: "/xrpc/com.atproto.repo.uploadBlob",
+                method: .post,
+                headers: [
+                    .contentType: "image/png",
+                    .contentLength: String(privateSpaceBlobBytes.count),
+                    .authorization: "Bearer \(accessJWT)",
+                ],
+                body: ByteBuffer(bytes: privateSpaceBlobBytes)
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+            }
+            let sharedEdges = try await activeDB.connection.query(
+                "SELECT namespace_kind FROM blob_namespace_references WHERE cid = ? ORDER BY namespace_kind",
+                [.text(spaceArchives.spaceBlobCID.string)]
+            )
+            XCTAssertEqual(
+                sharedEdges.compactMap { $0.column("namespace_kind")?.string },
+                ["public", "space"],
+                "explicit uploadBlob for shared CID must promote to public while keeping private space edge"
+            )
+            try await client.execute(
+                uri: "/xrpc/com.atproto.sync.getBlob?did=\(oldIdentity.did)&cid=\(spaceArchives.spaceBlobCID.string)",
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                XCTAssertEqual(Data(buffer: response.body), privateSpaceBlobBytes)
+            }
+
+            // 6. Concurrent head-change fencing check on installInboundMigratedRepository!
+            let loadedAccount = try await harness.control.account(did: oldIdentity.did)
+            let account = try XCTUnwrap(loadedAccount)
+            let signingRef = try XCTUnwrap(account.signingKey)
+            let rawSigningKey = try await harness.keyStore.key(
+                for: AccountKeyReference(
+                    accountDID: oldIdentity.did,
+                    purpose: .signing,
+                    generation: signingRef.generation
+                )
+            )
+            let signingKey = try P256.Signing.PrivateKey(rawRepresentation: rawSigningKey)
+            let racingHeadBox = NIOLockedValueBox<PublicRepositoryState?>(nil)
+            do {
+                _ = try await activeDB.installInboundMigratedRepository(
+                    from: DataCARByteSource(data: carReferencingPrivateSpaceBlob.carBytes),
+                    signingKey: signingKey,
+                    now: Date(),
+                    beforeCommit: {
+                        // Simulate a concurrent import advancing the head after
+                        // the outer import already snapshotted & signed its commit.
+                        let winner = try await activeDB.installInboundMigratedRepository(
+                            from: DataCARByteSource(data: secondCAR.carBytes),
+                            signingKey: signingKey,
+                            now: Date().addingTimeInterval(1)
+                        )
+                        racingHeadBox.withLockedValue { $0 = winner }
+                    }
+                )
+                XCTFail("Expected concurrentHeadChange when repository head advances before commit")
+            } catch let error as InboundMigrationRepositoryImportError {
+                XCTAssertEqual(error, .concurrentHeadChange)
+            }
+            let winnerHead = try XCTUnwrap(racingHeadBox.withLockedValue { $0 })
+            let loadedPersistedHead = try await activeDB.loadPublicRepositoryState()
+            let persistedHead = try XCTUnwrap(loadedPersistedHead)
+            XCTAssertEqual(persistedHead.commitCID, winnerHead.commitCID)
+            XCTAssertEqual(persistedHead.revision, winnerHead.revision)
         }
     }
 }

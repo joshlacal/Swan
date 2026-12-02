@@ -227,8 +227,8 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
             guard let rawDID = input.did?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !rawDID.isEmpty,
                   let did = try? AccountIdentifiers.validateDID(rawDID),
-                  did.hasPrefix("did:plc:") || did.hasPrefix("did:web:") else {
-                return xrpcError(.badRequest, error: "InvalidRequest", message: "Inbound migration requires a valid existing DID")
+                  did.hasPrefix("did:plc:") else {
+                return xrpcError(.badRequest, error: "InvalidRequest", message: "Inbound migration requires a valid existing did:plc DID")
             }
 
             // Rate-limit inbound createAccount attempts per client IP before
@@ -529,6 +529,8 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
             switch error {
             case .invalidCAR, .didMismatch:
                 return xrpcError(.badRequest, error: "InvalidRequest", message: "Invalid repository CAR archive")
+            case .concurrentHeadChange:
+                return xrpcError(.conflict, error: "InvalidSwap", message: "Repository head changed concurrently during import")
             case .resourceLimitExceeded:
                 return xrpcError(.contentTooLarge, error: "PayloadTooLarge", message: "Repository CAR exceeds import limits")
             case .repositoryNotInstalled, .signingFailed, .storageFailure:
@@ -759,13 +761,39 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
                 return xrpcError(.badRequest, error: "AccountNotFound", message: "Account not found")
             }
 
-            // Idempotent when already active and admitted.
+            // Idempotent when already active: still ensure the DB is promoted
+            // into the live read directory AND resume incomplete lifecycle
+            // event emission (`#identity` + `#account(active:true)` + `#sync`)
+            // in case an earlier activation crashed or failed after persisting
+            // `.active` but before emission completed.
             if account.status == .active {
                 try await accountDirectory.promoteMigratingAccountToActive(did: account.did)
+                if let lifecycleEmitter,
+                   let database = try await accountDirectory.migrationAccountDatabase(did: account.did),
+                   let metadata = try await database.migratedPLCActivationMetadata() {
+                    let operationID = "inbound-activate:\(account.did):\(metadata.terminalOperationCID)"
+                    let alreadyEmitted = try await database.hasRecordedActivationSyncEvent(
+                        did: account.did,
+                        operationID: operationID
+                    )
+                    if !alreadyEmitted {
+                        try await lifecycleEmitter.emitActivation(
+                            did: account.did,
+                            operationID: operationID,
+                            plcOperationCID: metadata.terminalOperationCID,
+                            handle: metadata.canonicalHandle,
+                            materialTime: metadata.materialTime,
+                            now: now
+                        )
+                    }
+                }
                 return Response(status: .ok, headers: [.cacheControl: "no-store"])
             }
             guard account.status == .deactivated else {
                 return xrpcError(.badRequest, error: "InvalidRequest", message: "Account is not eligible for activation")
+            }
+            guard account.did.hasPrefix("did:plc:") else {
+                return xrpcError(.badRequest, error: "InvalidRequest", message: "Inbound migration activation requires a did:plc account")
             }
             guard let database = try await accountDirectory.migrationAccountDatabase(did: account.did) else {
                 return xrpcError(.serviceUnavailable, error: "TemporarilyUnavailable", message: "Account database is unavailable")
@@ -783,22 +811,15 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
             }
 
             let expected = try await expectedCredentials(for: account)
-            let terminalPLCCID: String
-            if account.did.hasPrefix("did:plc:") {
-                do {
-                    terminalPLCCID = try await fetchVerifyAndPersistMigratedPLCIdentity(
-                        account: account,
-                        expected: expected,
-                        database: database
-                    )
-                } catch {
-                    return xrpcError(.badRequest, error: "InvalidRequest", message: "DID document does not yet point to this server with matching keys")
-                }
-            } else {
-                guard await isLiveDIDDocumentValidForSwan(account: account) else {
-                    return xrpcError(.badRequest, error: "InvalidRequest", message: "DID document does not yet point to this server with matching keys")
-                }
-                terminalPLCCID = repoState.commitCID.string
+            let activationMetadata: MigratedPLCActivationMetadata
+            do {
+                activationMetadata = try await fetchVerifyAndPersistMigratedPLCIdentity(
+                    account: account,
+                    expected: expected,
+                    database: database
+                )
+            } catch {
+                return xrpcError(.badRequest, error: "InvalidRequest", message: "DID document does not yet point to this server with matching keys")
             }
 
             // Flip durable status `.deactivated -> .active`, promote DB into
@@ -814,13 +835,13 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
             try await accountDirectory.promoteMigratingAccountToActive(did: account.did)
 
             if let lifecycleEmitter {
-                let operationID = "inbound-activate:\(account.did):\(terminalPLCCID)"
+                let operationID = "inbound-activate:\(account.did):\(activationMetadata.terminalOperationCID)"
                 try await lifecycleEmitter.emitActivation(
                     did: account.did,
                     operationID: operationID,
-                    plcOperationCID: terminalPLCCID,
-                    handle: account.canonicalHandle,
-                    materialTime: now,
+                    plcOperationCID: activationMetadata.terminalOperationCID,
+                    handle: activationMetadata.canonicalHandle,
+                    materialTime: activationMetadata.materialTime,
                     now: now
                 )
             }
@@ -875,7 +896,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
         account: AccountControlAccount,
         expected: ExpectedSwanCredentials,
         database: SQLiteAccountDatabase
-    ) async throws -> String {
+    ) async throws -> MigratedPLCActivationMetadata {
         guard let publicGenesisCommitCID = account.publicGenesisCommitCID else {
             throw SwanError.unavailable("missing public genesis commit CID")
         }
@@ -949,7 +970,10 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
         )
         try await database.installMigratedPLCIdentity(journal: journal, activeChain: history)
         try await controlStore.installMigratedPLCPreparationIntent(intent)
-        return verified.head.cid
+        guard let metadata = try await database.migratedPLCActivationMetadata() else {
+            throw SwanError.unavailable("persisted migrated PLC identity metadata is missing")
+        }
+        return metadata
     }
 
     private func isLiveDIDDocumentValidForSwan(account: AccountControlAccount) async -> Bool {
