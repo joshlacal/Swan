@@ -326,7 +326,8 @@ extension SQLiteControlDatabase: MigrationLegacySessionStore {
                     SELECT ?, account.did, NULL, ?
                     FROM accounts AS account
                     WHERE account.did = ?
-                      AND account.status IN ('active', 'deactivated')
+                      AND account.status = 'deactivated'
+                      AND account.inbound_migration_pending = 1
                     RETURNING family_id
                     """,
                     [

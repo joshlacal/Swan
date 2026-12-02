@@ -685,6 +685,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
             }
 
             guard let account = try await controlStore.account(did: principal.did),
+                  account.hasPendingInboundMigration,
                   let database = try await accountDirectory.migrationAccountDatabase(did: principal.did) else {
                 return xrpcError(.badRequest, error: "AccountNotFound", message: "Account not found")
             }
@@ -805,7 +806,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
                 }
                 return Response(status: .ok, headers: [.cacheControl: "no-store"])
             }
-            guard account.status == .deactivated else {
+            guard account.hasPendingInboundMigration else {
                 return xrpcError(.badRequest, error: "InvalidRequest", message: "Account is not eligible for activation")
             }
             guard account.did.hasPrefix("did:plc:") else {
@@ -841,13 +842,7 @@ public struct SwanInboundMigrationXRPCServer: Sendable {
             // Flip durable status `.deactivated -> .active`, promote DB into
             // live `databases` (which runs full `admitPublicRepositoryGeneration`),
             // and emit `#identity` + `#account(active: true)` + `#sync`.
-            _ = try await controlStore.transitionStatus(
-                did: account.did,
-                to: .active,
-                declaration: .init(),
-                emitting: nil,
-                now: now
-            )
+            try await controlStore.activatePendingInboundMigration(did: account.did, now: now)
             try await accountDirectory.promoteMigratingAccountToActive(did: account.did)
 
             if let lifecycleEmitter {

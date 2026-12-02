@@ -364,10 +364,9 @@ public actor DurableLegacySessionService {
     }
 
     /// Issues a full-access (`com.atproto.access`, `appPasswordID == nil`)
-    /// legacy session family for an account in `active` OR `deactivated`
-    /// status. Used strictly for inbound migration (`createAccount` and
-    /// deactivated password login in `createSession`). Refuses all other
-    /// account states (`takendown`, `suspended`, `deleting`, `deleted`).
+    /// legacy session family for an account marked as pending inbound
+    /// migration. Only inbound `createAccount` and pending-migration
+    /// `createSession` use this issuer.
     public func issueForMigration(
         did: String,
         now: Date = Date()
@@ -433,7 +432,7 @@ public actor DurableLegacySessionService {
         ) else {
             throw SwanError.unauthorized("legacy session is not active")
         }
-        let account = try await requireActiveOrDeactivatedAccount(did: family.did)
+        let account = try await requireActiveOrPendingInboundMigrationAccount(did: family.did)
         if account.status == .deactivated || requireFullAccess {
             guard family.appPasswordID == nil else {
                 throw SwanError.unauthorized("full-access account session required")
@@ -465,7 +464,7 @@ public actor DurableLegacySessionService {
             try await store.revokeLegacySessionFamily(familyID: family.familyID, now: now)
             throw SwanError.unauthorized("legacy session is not active")
         case let .active(family):
-            let account = try await requireActiveOrDeactivatedAccount(did: family.did)
+            let account = try await requireActiveOrPendingInboundMigrationAccount(did: family.did)
             if account.status == .deactivated {
                 guard family.appPasswordID == nil else {
                     throw SwanError.unauthorized("legacy session is not active")
@@ -512,10 +511,10 @@ public actor DurableLegacySessionService {
         }
     }
 
-    private func requireActiveOrDeactivatedAccount(did: String) async throws -> AccountControlAccount {
+    private func requireActiveOrPendingInboundMigrationAccount(did: String) async throws -> AccountControlAccount {
         do {
             guard let account = try await accountControlStore.account(did: did),
-                  account.status == .active || account.status == .deactivated else {
+                  account.status == .active || account.hasPendingInboundMigration else {
                 throw SwanError.unauthorized("legacy session account is not active")
             }
             return account

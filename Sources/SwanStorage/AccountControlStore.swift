@@ -592,6 +592,7 @@ public struct AccountControlAccount: Sendable, Equatable {
     public let did: String
     public let canonicalHandle: String
     public let status: AccountControlStatus
+    public let hasPendingInboundMigration: Bool
     public let createdAt: Date
     public let updatedAt: Date
     public let credentialState: AccountCredentialState
@@ -615,7 +616,8 @@ public struct AccountControlAccount: Sendable, Equatable {
         rotationKey: AccountControlKeyReference?,
         publicGenesisCommitCID: String? = nil,
         tombstone: AccountTombstoneMetadata? = nil,
-        export: AccountExportMetadata? = nil
+        export: AccountExportMetadata? = nil,
+        hasPendingInboundMigration: Bool = false
     ) throws {
         switch (signingKey, rotationKey) {
         case (.none, .none):
@@ -625,7 +627,7 @@ public struct AccountControlAccount: Sendable, Equatable {
         default:
             throw AccountControlStoreError.invalidInput
         }
-        guard status.isCanonicalValue else {
+        guard status.isCanonicalValue, !hasPendingInboundMigration || status == .deactivated else {
             throw AccountControlStoreError.invalidStatus
         }
         guard AccountControlMetadata.isDID(did),
@@ -642,6 +644,7 @@ public struct AccountControlAccount: Sendable, Equatable {
         self.did = did
         self.canonicalHandle = canonicalHandle
         self.status = status
+        self.hasPendingInboundMigration = hasPendingInboundMigration
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.credentialState = credentialState

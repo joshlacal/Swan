@@ -370,7 +370,7 @@ public actor DurableAccountDirectory {
             do {
                 if let account = try await store.account(
                     canonicalHandle: canonicalHandle
-                ), account.status == .deactivated,
+                ), account.hasPendingInboundMigration,
                    account.credentialState == .configured {
                     do {
                         if let credential = try await migrationStore.deactivatedMigrationCredential(
@@ -436,7 +436,11 @@ public actor DurableAccountDirectory {
                 throw AccountLoginAuthenticationError.unavailable
             }
             if !activeFactors.isEmpty && authFactorToken == nil {
-                return .rejected
+                return .authenticated(AccountAuthenticationSuccess(
+                    account: finalized.account,
+                    credentialWasRehashed: false,
+                    requiresFactor: true
+                ))
             }
             if let authFactorToken {
                 guard let loginFactorTokenVerifier else {

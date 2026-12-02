@@ -2692,17 +2692,22 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
                 emitting: nil,
                 now: Date().addingTimeInterval(61)
             )
-            let resumedSession = try await harness.legacySessions.issueForMigration(did: oldIdentity.did)
-            try await client.execute(
-                uri: "/xrpc/com.atproto.server.activateAccount",
-                method: .post,
-                headers: [.authorization: "Bearer \(resumedSession.accessJWT)"]
-            ) { response in
-                XCTAssertEqual(response.status, .ok)
+            do {
+                _ = try await harness.legacySessions.issueForMigration(did: oldIdentity.did)
+                XCTFail("operator-deactivated accounts must not get migration sessions")
+            } catch let error as AccountControlStoreError {
+                XCTAssertEqual(error, .invalidTransition)
             }
+            _ = try await harness.control.transitionStatus(
+                did: oldIdentity.did,
+                to: .active,
+                declaration: .init(),
+                emitting: nil,
+                now: Date().addingTimeInterval(62)
+            )
 
             let verifiedHandleCount = await handleVerifier.verificationCount
-            XCTAssertEqual(verifiedHandleCount, 3)
+            XCTAssertEqual(verifiedHandleCount, 2)
 
             let afterReactivation = try await activeDB.migratedPLCIdentityJournal()
             let historyAfterReactivation = try await activeDB.publicPLCOperationHistory()

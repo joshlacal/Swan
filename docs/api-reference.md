@@ -215,7 +215,7 @@ instead; see the account portal REST API section.
 
 When `swan serve` is started with `--enable-inbound-migration` (which requires `--enable-legacy-sessions`, `--enable-public-repository-mutations`, an invite HMAC secret, and an account KEK), Swan mounts the exact AT Protocol inbound migration XRPC surface used by tools such as PDS MOOver (`pdsmoover.com/moover`), while keeping all other routes closed unless explicitly enabled.
 
-Migrating accounts start in `.deactivated` state. Public reads (`getRecord`, `describeRepo`, `sync.getRepo`, `sync.getBlob`), public write mutations (`createRecord`, `putRecord`, `deleteRecord`, `applyWrites`), `getServiceAuth`, app passwords, and OAuth remain denied until `activateAccount` succeeds. During migration, full-access account-password Bearer sessions for a `.deactivated` account are admitted only on `createSession`, `refreshSession`, `getSession`, `checkAccountStatus`, `importRepo`, `listMissingBlobs`, `uploadBlob`, `putPreferences`, `getPreferences`, `getRecommendedDidCredentials`, `submitPlcOperation`, `activateAccount`, `com.atproto.space.importSpaceMeta`, and `com.atproto.space.importRepo`.
+Swan marks newly imported accounts as pending inbound migration while they are in `.deactivated` state. Activation clears the marker. Accounts deactivated through the operator lifecycle cannot use migration endpoints to reactivate themselves. Public reads (`getRecord`, `describeRepo`, `sync.getRepo`, `sync.getBlob`), public write mutations (`createRecord`, `putRecord`, `deleteRecord`, `applyWrites`), `getServiceAuth`, app passwords, and OAuth remain denied until `activateAccount` succeeds. During migration, full-access account-password Bearer sessions for accounts marked as pending inbound migration are admitted only on `createSession`, `refreshSession`, `getSession`, `checkAccountStatus`, `importRepo`, `listMissingBlobs`, `uploadBlob`, `putPreferences`, `getPreferences`, `getRecommendedDidCredentials`, `submitPlcOperation`, `activateAccount`, `com.atproto.space.importSpaceMeta`, and `com.atproto.space.importRepo`.
 
 Operators mint single-use or multi-use invite codes offline with `swan account create-invite` (and inspect them with `swan account list-invites`).
 
@@ -227,7 +227,7 @@ Operators mint single-use or multi-use invite codes offline with `swan account c
 #### `com.atproto.repo.importRepo`
 - **Method**: `POST`
 - **Authentication**: Full-access Legacy Bearer JWT (account may be `.deactivated`).
-- **Request Body**: CAR v1 binary stream (`Content-Type: application/vnd.ipld.car`, bounded at 256 MiB / 500,000 blocks). Verifies the source commit DID and MST integrity, extracts referenced blob CIDs, re-signs a fresh monotonic commit with Swan's provisioned P-256 signing key, and commits atomically to the migrating account's isolated SQLite database without emitting firehose events.
+- **Request Body**: CAR v1 binary stream (`Content-Type: application/vnd.ipld.car`, bounded at 256 MiB / 500,000 blocks). Verifies the source commit DID and MST integrity, rejects source revisions more than five minutes ahead of the server clock, extracts modern and legacy blob references, re-signs a fresh monotonic commit with Swan's provisioned P-256 signing key, and commits atomically to the migrating account's isolated SQLite database without emitting firehose events.
 - **Returns**: 200 OK empty response.
 
 #### `com.atproto.repo.listMissingBlobs`

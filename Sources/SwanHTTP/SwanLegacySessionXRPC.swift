@@ -950,7 +950,7 @@ public struct SwanDurableLegacySessionDirectory: SwanLegacySessionDirectory {
             account = nil
         }
         guard let account,
-              account.status == .active || account.status == .deactivated else {
+              account.status == .active || account.hasPendingInboundMigration else {
             return nil
         }
         return (did: account.did, status: account.status)
