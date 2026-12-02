@@ -205,6 +205,13 @@ public enum SQLiteLayout {
         )
         """,
         """
+        CREATE TABLE IF NOT EXISTS inbound_migration_service_auth_jtis (
+            jti_digest BLOB PRIMARY KEY CHECK(length(jti_digest) = 32),
+            expires_at INTEGER NOT NULL CHECK(expires_at >= 0)
+        ) WITHOUT ROWID
+        """,
+        "CREATE INDEX IF NOT EXISTS inbound_migration_service_auth_jtis_expiry ON inbound_migration_service_auth_jtis(expires_at)",
+        """
         CREATE TABLE IF NOT EXISTS account_app_passwords (
             id TEXT PRIMARY KEY,
             did TEXT NOT NULL REFERENCES accounts(did) ON DELETE CASCADE,
@@ -1397,6 +1404,28 @@ public enum SQLiteLayout {
             rotation_key_generation INTEGER NOT NULL CHECK(rotation_key_generation = signing_key_generation)
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS plc_migrated_identity_journal (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            request_id TEXT NOT NULL UNIQUE,
+            genesis_operation_cid TEXT NOT NULL,
+            adopted_sequence INTEGER NOT NULL CHECK(adopted_sequence > 0),
+            canonical_handle TEXT NOT NULL,
+            pds_origin TEXT NOT NULL,
+            signing_key_reference TEXT NOT NULL,
+            rotation_key_reference TEXT NOT NULL,
+            public_genesis_commit_cid TEXT NOT NULL,
+            stage INTEGER NOT NULL CHECK(stage = 4)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS public_repository_blob_refs (
+            cid TEXT NOT NULL,
+            record_uri TEXT NOT NULL,
+            PRIMARY KEY(cid, record_uri)
+        ) WITHOUT ROWID
+        """,
+        "CREATE INDEX IF NOT EXISTS public_repository_blob_refs_by_cid ON public_repository_blob_refs(cid)",
         """
         CREATE TABLE IF NOT EXISTS permissioned_repository_state (
             space_uri TEXT NOT NULL,
@@ -9419,6 +9448,11 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
             // A blob copied after `com.atproto.space.importRepo` is attached
             // to the spaces whose imported records reference it.
             try await promoteImportedSpaceBlobReferences(cid: reference.cid)
+            // A blob copied after `com.atproto.repo.importRepo` is promoted
+            // to the public namespace when referenced by imported public
+            // repository records (still hidden from anonymous reads while the
+            // migrating account remains deactivated).
+            try await promoteImportedPublicBlobReferenceIfExpected(cid: reference.cid)
         }
         return reference
     }

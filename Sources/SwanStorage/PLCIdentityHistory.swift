@@ -100,4 +100,20 @@ public protocol PublicPLCIdentityVerifying: PublicPLCGenesisVerifying {
         _ history: [PublicPLCOperationHistoryEntry],
         expectedDID: String
     ) throws -> PublicPLCIdentityState
+
+    func verifyMigratedIdentityHistory(
+        _ history: [PublicPLCOperationHistoryEntry],
+        adoptedSequence: Int,
+        expectedDID: String
+    ) throws -> PublicPLCIdentityState
+}
+
+public extension PublicPLCIdentityVerifying {
+    func verifyMigratedIdentityHistory(
+        _ history: [PublicPLCOperationHistoryEntry],
+        adoptedSequence _: Int,
+        expectedDID: String
+    ) throws -> PublicPLCIdentityState {
+        try verifyIdentityHistory(history, expectedDID: expectedDID)
+    }
 }

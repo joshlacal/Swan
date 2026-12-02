@@ -73,20 +73,28 @@ private enum ActorPreferencesXRPCFailure: Error {
 public struct SwanActorPreferencesXRPCServer: Sendable {
     let authorizer: any SwanActorPreferencesResourceAuthorizing
     let store: any ActorPreferencesStore
+    let migrationLegacySessions: DurableLegacySessionService?
 
     public init(
         authorizer: any SwanActorPreferencesResourceAuthorizing,
-        store: any ActorPreferencesStore
+        store: any ActorPreferencesStore,
+        migrationLegacySessions: DurableLegacySessionService? = nil
     ) {
         self.authorizer = authorizer
         self.store = store
+        self.migrationLegacySessions = migrationLegacySessions
     }
 
     /// Installs the routes using the process-wide production body admission
     /// policy. Exposed for focused standalone testing of this capability in
     /// isolation from `SwanHTTPServer`.
     public func register(on router: Router<SwanHTTPRequestContext>) {
-        registerSwanActorPreferencesXRPC(on: router, authorizer: authorizer, store: store)
+        registerSwanActorPreferencesXRPC(
+            on: router,
+            authorizer: authorizer,
+            store: store,
+            migrationLegacySessions: migrationLegacySessions
+        )
     }
 
     /// Installs the routes using the caller's shared body admission policy.
@@ -95,13 +103,15 @@ public struct SwanActorPreferencesXRPCServer: Sendable {
     /// `accountEmailXRPC?.register(on:requestBodyAdmission:)`.
     func register(
         on router: Router<SwanHTTPRequestContext>,
-        requestBodyAdmission: SwanRequestBodyAdmissionConfiguration
+        requestBodyAdmission: SwanRequestBodyAdmissionConfiguration,
+        migrationLegacySessions overrideMigrationSessions: DurableLegacySessionService? = nil
     ) {
         registerSwanActorPreferencesXRPC(
             on: router,
             authorizer: authorizer,
             store: store,
-            requestBodyAdmission: requestBodyAdmission
+            requestBodyAdmission: requestBodyAdmission,
+            migrationLegacySessions: overrideMigrationSessions ?? migrationLegacySessions
         )
     }
 }
@@ -114,7 +124,8 @@ public struct SwanActorPreferencesXRPCServer: Sendable {
 public func registerSwanActorPreferencesXRPC(
     on router: Router<SwanHTTPRequestContext>,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
-    store: any ActorPreferencesStore
+    store: any ActorPreferencesStore,
+    migrationLegacySessions: DurableLegacySessionService? = nil
 ) {
     registerSwanActorPreferencesXRPC(
         on: router,
@@ -123,7 +134,8 @@ public func registerSwanActorPreferencesXRPC(
         requestBodyAdmission: .init(
             admission: .processShared,
             policy: .productionDefault
-        )
+        ),
+        migrationLegacySessions: migrationLegacySessions
     )
 }
 
@@ -131,7 +143,8 @@ func registerSwanActorPreferencesXRPC(
     on router: Router<SwanHTTPRequestContext>,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
     store: any ActorPreferencesStore,
-    requestBodyAdmission: SwanRequestBodyAdmissionConfiguration
+    requestBodyAdmission: SwanRequestBodyAdmissionConfiguration,
+    migrationLegacySessions: DurableLegacySessionService? = nil
 ) {
     let getPath = RouterPath("/xrpc/\(AppBskyActorGetPreferences.typeIdentifier)")
     let putPath = RouterPath("/xrpc/\(AppBskyActorPutPreferences.typeIdentifier)")
@@ -141,7 +154,8 @@ func registerSwanActorPreferencesXRPC(
             request,
             context: context,
             authorizer: authorizer,
-            store: store
+            store: store,
+            migrationLegacySessions: migrationLegacySessions
         )
     }
     router.post(putPath) { request, context async -> Response in
@@ -150,7 +164,8 @@ func registerSwanActorPreferencesXRPC(
             context: context,
             authorizer: authorizer,
             store: store,
-            requestBodyAdmission: requestBodyAdmission
+            requestBodyAdmission: requestBodyAdmission,
+            migrationLegacySessions: migrationLegacySessions
         )
     }
 
@@ -173,7 +188,8 @@ private func handleGetActorPreferences(
     _ request: Request,
     context: SwanHTTPRequestContext,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
-    store: any ActorPreferencesStore
+    store: any ActorPreferencesStore,
+    migrationLegacySessions: DurableLegacySessionService?
 ) async -> Response {
     let path = "/xrpc/\(AppBskyActorGetPreferences.typeIdentifier)"
     let now = Date()
@@ -187,6 +203,7 @@ private func handleGetActorPreferences(
             method: "GET",
             path: path,
             authorizer: authorizer,
+            migrationLegacySessions: migrationLegacySessions,
             now: now
         )
         isOAuthDPoP = authorized.isOAuth
@@ -217,7 +234,8 @@ private func handlePutActorPreferences(
     context: SwanHTTPRequestContext,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
     store: any ActorPreferencesStore,
-    requestBodyAdmission: SwanRequestBodyAdmissionConfiguration
+    requestBodyAdmission: SwanRequestBodyAdmissionConfiguration,
+    migrationLegacySessions: DurableLegacySessionService?
 ) async -> Response {
     let path = "/xrpc/\(AppBskyActorPutPreferences.typeIdentifier)"
     let now = Date()
@@ -245,13 +263,21 @@ private func handlePutActorPreferences(
             method: "POST",
             path: path,
             authorizer: authorizer,
+            migrationLegacySessions: migrationLegacySessions,
             now: now
         )
         isOAuthDPoP = authorized.isOAuth
         // Always write under the authenticated subject. The request body
         // has no DID field at all in this lexicon, so there is nothing to
         // accidentally trust from the caller here.
-        try await store.setActorPreferences(did: authorized.subject, json: json)
+        if authorized.isDeactivatedMigration {
+            guard let migrationStore = store as? any InboundMigrationControlStore else {
+                throw ActorPreferencesXRPCFailure.unavailable
+            }
+            try await migrationStore.setMigratingActorPreferences(did: authorized.subject, json: json)
+        } else {
+            try await store.setActorPreferences(did: authorized.subject, json: json)
+        }
         let result = actorPreferencesSuccess()
         guard isOAuthDPoP else { return result }
         return await SwanDPoPHeaders.attachNonceIfMissing(result) {
@@ -275,8 +301,30 @@ private func authorizedActorPreferencesSubject(
     method: String,
     path: String,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
+    migrationLegacySessions: DurableLegacySessionService?,
     now: Date
-) async throws -> (subject: String, isOAuth: Bool) {
+) async throws -> (subject: String, isOAuth: Bool, isDeactivatedMigration: Bool) {
+    if let migrationLegacySessions,
+       let authHeader = request.headers[values: .authorization].first,
+       request.headers[values: .authorization].count == 1 {
+        let parts = authHeader.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+        if parts.count == 2, parts[0].lowercased() == "bearer", !parts[1].isEmpty {
+            if let principal = try? await migrationLegacySessions.authorizeForMigration(
+                accessJWT: String(parts[1]),
+                requireFullAccess: false,
+                now: now
+            ) {
+                guard principal.permissions.hasBaseATProtocolScope else {
+                    throw ActorPreferencesXRPCFailure.unauthorized
+                }
+                return (
+                    subject: principal.did,
+                    isOAuth: false,
+                    isDeactivatedMigration: principal.status == .deactivated
+                )
+            }
+        }
+    }
     let authorization: AuthorizationContext
     do {
         authorization = try await authorizer.authorizeActorPreferences(
@@ -329,7 +377,7 @@ private func authorizedActorPreferencesSubject(
     guard permissions.hasBaseATProtocolScope else {
         throw ActorPreferencesXRPCFailure.unauthorized
     }
-    return (subject, isOAuth)
+    return (subject, isOAuth, false)
 }
 
 /// Collects the PUT body under the shared admission policy and validates

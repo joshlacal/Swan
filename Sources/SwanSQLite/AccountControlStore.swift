@@ -3554,3 +3554,353 @@ extension SQLiteControlDatabase {
             value.utf8.allSatisfy { $0 >= 0x20 && $0 <= 0x7e }
     }
 }
+
+extension SQLiteControlDatabase: InboundMigrationControlStore {
+    private static let maximumServiceAuthJTIRows = 100_000
+    private static let serviceAuthJTIPurgeBatchSize = 256
+
+    public func createMigratingAccount(
+        _ input: InboundMigrationAccountRegistration,
+        now: Date
+    ) async throws -> AccountControlAccount {
+        let registration = input.registration
+        do {
+            try validate(registration: registration)
+        } catch {
+            throw InboundMigrationControlError.invalidInput
+        }
+        guard (try? AccountEmailAddress(input.email.value)) == input.email else {
+            throw InboundMigrationControlError.invalidInput
+        }
+        if let digest = input.inviteDigest {
+            guard digest.count == 32 else {
+                throw InboundMigrationControlError.invalidInput
+            }
+        }
+        let timestamp: Int
+        do {
+            timestamp = try controlTimestamp(now)
+        } catch {
+            throw InboundMigrationControlError.invalidInput
+        }
+        return try await withConnectionGate {
+            try await transaction {
+                let didRows = try await connection.query(
+                    """
+                    SELECT did FROM accounts WHERE did = ?
+                    UNION ALL
+                    SELECT did FROM account_deletion_tombstones WHERE did = ?
+                    """,
+                    [.text(registration.did), .text(registration.did)]
+                )
+                guard didRows.isEmpty else {
+                    throw InboundMigrationControlError.duplicateDID
+                }
+                let handleRows = try await connection.query(
+                    "SELECT did FROM accounts WHERE handle = ?",
+                    [.text(registration.canonicalHandle)]
+                )
+                guard handleRows.isEmpty else {
+                    throw InboundMigrationControlError.duplicateHandle
+                }
+                let emailRows = try await connection.query(
+                    "SELECT did FROM account_emails WHERE email = ?",
+                    [.text(input.email.value)]
+                )
+                guard emailRows.isEmpty else {
+                    throw InboundMigrationControlError.duplicateEmail
+                }
+
+                // Validate invite availability before inserting the account so
+                // an invalid/expired/reused invite never creates an account row.
+                if let inviteDigest = input.inviteDigest {
+                    let available = try await connection.query(
+                        """
+                        SELECT invite_digest FROM signup_invites
+                        WHERE invite_digest = ?
+                          AND redeemed_at IS NULL
+                          AND (expires_at IS NULL OR expires_at > ?)
+                        LIMIT 1
+                        """,
+                        [blob(inviteDigest), .integer(timestamp)]
+                    )
+                    guard available.count == 1 else {
+                        throw InboundMigrationControlError.invalidInviteCode
+                    }
+                }
+
+                let createdAt = try controlTimestamp(registration.createdAt)
+                _ = try await connection.query(
+                    """
+                    INSERT INTO accounts(
+                        did, handle, status, created_at, updated_at,
+                        password_verifier,
+                        signing_key_generation, signing_key_reference,
+                        rotation_key_generation, rotation_key_reference,
+                        public_genesis_commit_cid,
+                        tombstone_declared_at, tombstone_reason,
+                        export_declared_at, export_reference
+                    ) VALUES (?, ?, 'deactivated', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)
+                    """,
+                    [
+                        .text(registration.did),
+                        .text(registration.canonicalHandle),
+                        .integer(createdAt),
+                        .integer(createdAt),
+                        .text(registration.passwordVerifier),
+                        .integer(try controlGeneration(registration.signingKey.generation)),
+                        .text(registration.signingKey.reference),
+                        .integer(try controlGeneration(registration.rotationKey.generation)),
+                        .text(registration.rotationKey.reference),
+                        optionalText(registration.publicGenesisCommitCID),
+                    ]
+                )
+
+                _ = try await connection.query(
+                    """
+                    INSERT INTO account_emails(did, email, verified_at, updated_at)
+                    VALUES (?, ?, NULL, ?)
+                    """,
+                    [.text(registration.did), .text(input.email.value), .integer(timestamp)]
+                )
+
+                if let inviteDigest = input.inviteDigest {
+                    let redeemed = try await connection.query(
+                        """
+                        UPDATE signup_invites
+                        SET redeemed_at = ?, redemption_account_did = ?
+                        WHERE invite_digest = ?
+                          AND redeemed_at IS NULL
+                          AND (expires_at IS NULL OR expires_at > ?)
+                        RETURNING invite_digest
+                        """,
+                        [
+                            .integer(timestamp),
+                            .text(registration.did),
+                            blob(inviteDigest),
+                            .integer(timestamp),
+                        ]
+                    )
+                    guard redeemed.count == 1 else {
+                        throw InboundMigrationControlError.invalidInviteCode
+                    }
+                }
+
+                return try await requiredAccount(did: registration.did)
+            }
+        }
+    }
+
+    public func deactivatedAccountDIDs() async throws -> [String] {
+        try await withConnectionGate {
+            let rows = try await connection.query(
+                "SELECT did, status FROM accounts WHERE status = 'deactivated' ORDER BY did"
+            )
+            var result: [String] = []
+            var previous: String?
+            for row in rows {
+                let did = try requiredText(row, "did")
+                let status = try AccountControlStatus(rawValue: requiredText(row, "status"))
+                guard AccountControlIdentifiers.isDID(did),
+                      status == .deactivated,
+                      status.isCanonicalValue,
+                      previous.map({ $0 < did }) ?? true else {
+                    throw AccountControlStoreError.malformedRecord
+                }
+                result.append(did)
+                previous = did
+            }
+            return result
+        }
+    }
+
+    public func hasAvailableSignupInvite(
+        digest: Data,
+        now: Date
+    ) async throws -> Bool {
+        guard digest.count == 32 else {
+            return false
+        }
+        let nowMicros = try controlTimestamp(now)
+        return try await withConnectionGate {
+            let rows = try await connection.query(
+                """
+                SELECT 1 FROM signup_invites
+                WHERE invite_digest = ?
+                  AND redeemed_at IS NULL
+                  AND (expires_at IS NULL OR expires_at > ?)
+                LIMIT 1
+                """,
+                [blob(digest), .integer(nowMicros)]
+            )
+            return !rows.isEmpty
+        }
+    }
+
+    public func claimInboundMigrationServiceAuthJTI(
+        digest: Data,
+        expiresAt: Date,
+        now: Date
+    ) async throws -> Bool {
+        guard digest.count == 32 else {
+            throw AccountControlStoreError.invalidInput
+        }
+        let nowMicros = try controlTimestamp(now)
+        let expiryMicros = try controlTimestamp(expiresAt)
+        guard expiryMicros > nowMicros else {
+            return false
+        }
+        return try await withConnectionGate {
+            try await transaction {
+                _ = try await connection.query(
+                    """
+                    DELETE FROM inbound_migration_service_auth_jtis
+                    WHERE jti_digest IN (
+                        SELECT jti_digest
+                        FROM inbound_migration_service_auth_jtis
+                        WHERE expires_at <= ?
+                        ORDER BY expires_at ASC
+                        LIMIT ?
+                    )
+                    """,
+                    [.integer(nowMicros), .integer(Self.serviceAuthJTIPurgeBatchSize)]
+                )
+                let existing = try await connection.query(
+                    """
+                    SELECT 1 FROM inbound_migration_service_auth_jtis
+                    WHERE jti_digest = ?
+                    LIMIT 1
+                    """,
+                    [blob(digest)]
+                )
+                if !existing.isEmpty {
+                    return false
+                }
+                let counts = try await connection.query(
+                    "SELECT COUNT(*) AS row_count FROM inbound_migration_service_auth_jtis"
+                )
+                guard let count = counts.first?.column("row_count")?.integer,
+                      count < Self.maximumServiceAuthJTIRows else {
+                    throw AccountControlStoreError.unavailable
+                }
+                let inserted = try await connection.query(
+                    """
+                    INSERT INTO inbound_migration_service_auth_jtis(jti_digest, expires_at)
+                    VALUES (?, ?)
+                    ON CONFLICT(jti_digest) DO NOTHING
+                    RETURNING jti_digest
+                    """,
+                    [blob(digest), .integer(expiryMicros)]
+                )
+                return inserted.count == 1
+            }
+        }
+    }
+
+    public func deactivatedMigrationCredential(
+        did: String
+    ) async throws -> AccountControlCredential? {
+        guard AccountControlIdentifiers.isDID(did) else {
+            throw AccountControlStoreError.invalidInput
+        }
+        return try await withConnectionGate {
+            let rows = try await connection.query(
+                """
+                SELECT password_verifier, updated_at
+                FROM accounts
+                WHERE did = ? AND status = 'deactivated'
+                """,
+                [.text(did)]
+            )
+            guard let row = rows.first else { return nil }
+            guard let verifier = try optionalText(row, "password_verifier") else { return nil }
+            guard validVerifier(verifier) else { throw AccountControlStoreError.malformedRecord }
+            return try AccountControlCredential(
+                did: did,
+                verifier: verifier,
+                updatedAt: try requiredDate(row, "updated_at")
+            )
+        }
+    }
+
+    public func finalizeDeactivatedMigrationAuthentication(
+        did: String,
+        expectedVerifier: String,
+        now _: Date
+    ) async throws -> AccountAuthenticationFinalization? {
+        guard AccountControlIdentifiers.isDID(did), validVerifier(expectedVerifier) else {
+            throw AccountControlStoreError.invalidInput
+        }
+        return try await withConnectionGate {
+            try await transaction {
+                let rows = try await connection.query(
+                    accountSelectSQL + " WHERE did = ?",
+                    [.text(did)]
+                )
+                guard let row = rows.first else { return nil }
+                let account = try decodeAccount(row)
+                guard account.status == .deactivated,
+                      try optionalText(row, "password_verifier") == expectedVerifier else {
+                    return nil
+                }
+                return AccountAuthenticationFinalization(
+                    account: account,
+                    credentialWasReplaced: false
+                )
+            }
+        }
+    }
+
+    public func installMigratedPLCPreparationIntent(
+        _ intent: PLCAccountPreparationIntent
+    ) async throws {
+        guard intent.stage == .submitted else {
+            throw PLCAccountPreparationStoreError.invalidTransition
+        }
+        try await withConnectionGate {
+            try await transaction {
+                let existingRows = try await connection.query(
+                    """
+                    SELECT request_id, did, canonical_handle, pds_origin,
+                           repository_revision, operation_cid, stage
+                    FROM plc_account_preparation_intents
+                    WHERE request_id = ?
+                    """,
+                    [.text(intent.requestID)]
+                )
+                if let row = existingRows.first {
+                    let storedDID = try requiredText(row, "did")
+                    let storedHandle = try requiredText(row, "canonical_handle")
+                    let storedOrigin = try requiredText(row, "pds_origin")
+                    let storedOpCID = try requiredText(row, "operation_cid")
+                    let storedStage = row.column("stage")?.integer
+                    guard storedDID == intent.did,
+                          storedHandle == intent.canonicalHandle,
+                          storedOrigin == intent.pdsOrigin,
+                          storedOpCID == intent.operationCID,
+                          storedStage == PLCAccountPreparationStage.submitted.rawValue else {
+                        throw PLCAccountPreparationStoreError.conflict
+                    }
+                    return
+                }
+                _ = try await connection.query(
+                    """
+                    INSERT INTO plc_account_preparation_intents(
+                        request_id, did, canonical_handle, pds_origin,
+                        repository_revision, operation_cid, stage
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        .text(intent.requestID),
+                        .text(intent.did),
+                        .text(intent.canonicalHandle),
+                        .text(intent.pdsOrigin),
+                        .text(intent.repositoryRevision),
+                        .text(intent.operationCID),
+                        .integer(PLCAccountPreparationStage.submitted.rawValue),
+                    ]
+                )
+            }
+        }
+    }
+}

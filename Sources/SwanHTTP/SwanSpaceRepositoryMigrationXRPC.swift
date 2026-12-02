@@ -76,8 +76,48 @@ private struct AuthenticatedClearRecordsHandler {
 
 private struct AuthenticatedImportRepoHandler {
     let capability: SwanAuthenticatedSpaceRecordsCapability
+    let inboundMigration: SwanInboundMigrationXRPCServer?
 
     func handle(_ archive: Data, request: Request) async throws {
+        // When inbound PDS migration is enabled, PDS MOOver Spaces beta sends
+        // `com.atproto.space.importRepo` with the migrating account's
+        // full-access legacy Bearer session while still `deactivated`.
+        if let inboundMigration,
+           let authHeader = request.headers[values: .authorization].first,
+           request.headers[values: .authorization].count == 1 {
+            let parts = authHeader.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2, parts[0].lowercased() == "bearer", !parts[1].isEmpty {
+                let principal: DurableLegacySessionService.MigrationSessionPrincipal
+                do {
+                    principal = try await inboundMigration.sessions.authorizeForMigration(
+                        accessJWT: String(parts[1]),
+                        requireFullAccess: true
+                    )
+                } catch {
+                    throw AuthenticatedSpaceWriteFailure.denied
+                }
+                let verified: VerifiedSpaceSTARRecovery
+                do {
+                    verified = try SpaceSTARCodec.decodeImport(archive)
+                } catch {
+                    throw AuthenticatedSpaceWriteFailure.invalidRepoFile
+                }
+                guard verified.commit.repo == principal.did else {
+                    throw AuthenticatedSpaceWriteFailure.repoMismatch
+                }
+                do {
+                    try await inboundMigration.accountDirectory.importSpaceRepositoryForMigration(
+                        space: verified.commit.space,
+                        author: principal.did,
+                        records: verified.records,
+                        ltHash: verified.ltHash
+                    )
+                    return
+                } catch {
+                    throw spaceRepositoryMigrationFailure(for: error)
+                }
+            }
+        }
         let authorization = try await authorizeWrite(
             capability.authorizer, request: request,
             fixedPath: "/xrpc/com.atproto.space.importRepo"
@@ -142,9 +182,13 @@ func registerAuthenticatedClearRecordsEndpoint(
 
 func registerAuthenticatedImportRepoEndpoint(
     on router: Router<BasicRequestContext>,
-    capability: SwanAuthenticatedSpaceRecordsCapability
+    capability: SwanAuthenticatedSpaceRecordsCapability,
+    inboundMigration: SwanInboundMigrationXRPCServer? = nil
 ) {
-    let handler = AuthenticatedImportRepoHandler(capability: capability)
+    let handler = AuthenticatedImportRepoHandler(
+        capability: capability,
+        inboundMigration: inboundMigration
+    )
     let path: RouterPath = "/xrpc/com.atproto.space.importRepo"
     router.post(path) { request, context async -> Response in
         guard SpaceImportBody.acceptsHeaders(request) else {

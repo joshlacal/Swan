@@ -123,6 +123,9 @@ public struct SwanHTTPConfiguration: Sendable, Equatable {
     /// is switched on by the same assembly that switches on the enforcement
     /// instead of by editing a route body.
     public let inviteCodeRequired: Bool
+    /// Normalized user handle domain suffixes advertised by
+    /// `com.atproto.server.describeServer` (for example, `[".swan.place"]`).
+    public let availableUserDomains: [String]
     /// The public XRPC method contract this process registers, selected by
     /// profile id rather than named as a literal at the registration site. The
     /// default preserves the historical hardcoded surface; `swan serve` derives
@@ -137,6 +140,7 @@ public struct SwanHTTPConfiguration: Sendable, Equatable {
         maximumConnections: Int = 256,
         idleTimeoutSeconds: Int = 60,
         inviteCodeRequired: Bool = false,
+        availableUserDomains: [String] = [],
         publicRouteSurface: SwanPublicRouteSurface = .default
     ) {
         precondition(maximumConnections > 0)
@@ -147,6 +151,7 @@ public struct SwanHTTPConfiguration: Sendable, Equatable {
         self.maximumConnections = maximumConnections
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.inviteCodeRequired = inviteCodeRequired
+        self.availableUserDomains = availableUserDomains
         self.publicRouteSurface = publicRouteSurface
     }
 }
@@ -456,6 +461,9 @@ public struct SwanHTTPServer: Sendable {
     /// deactivate/delete/invite/listInvites) are operator/management-session
     /// authorized and are not registered as live public routes in this task.
     public let accountLifecycleXRPC: SwanAccountLifecycleXRPCAdapter?
+    /// Optional PDS MOOver / AT Protocol inbound migration runtime. Nil keeps
+    /// the migration endpoints behind the unknown-public 404 guards.
+    public let inboundMigrationXRPC: SwanInboundMigrationXRPCServer?
     /// Optional did:web identity surface. When present, its public one-time
     /// claim endpoint and management-session-authenticated reserve/claim/
     /// rotate/remove/reverify/admission routes are registered before the
@@ -532,6 +540,7 @@ public struct SwanHTTPServer: Sendable {
         accountDeletionXRPC: SwanAccountDeletionXRPCServer? = nil,
         accountPortalHTTP: SwanAccountPortalHTTP? = nil,
         accountLifecycleXRPC: SwanAccountLifecycleXRPCAdapter? = nil,
+        inboundMigrationXRPC: SwanInboundMigrationXRPCServer? = nil,
         didWebIdentityHTTP: SwanDidWebIdentityHTTP? = nil,
         actorPreferencesXRPC: SwanActorPreferencesXRPCServer? = nil,
         xrpcPipethrough: SwanXRPCPipethroughServer? = nil,
@@ -567,6 +576,7 @@ public struct SwanHTTPServer: Sendable {
         self.accountDeletionXRPC = accountDeletionXRPC
         self.accountPortalHTTP = accountPortalHTTP
         self.accountLifecycleXRPC = accountLifecycleXRPC
+        self.inboundMigrationXRPC = inboundMigrationXRPC
         self.didWebIdentityHTTP = didWebIdentityHTTP
         self.actorPreferencesXRPC = actorPreferencesXRPC
         self.xrpcPipethrough = xrpcPipethrough
@@ -950,10 +960,11 @@ public struct SwanHTTPServer: Sendable {
         // exact routes and before local XRPC/OAuth/repository routes.
         accountPortalHTTP?.registerAssets(on: router)
 
+        let availableUserDomains = configuration.availableUserDomains
         router.get("/xrpc/com.atproto.server.describeServer") { _, _ -> Response in
             jsonResponse(ServerDescription(
                 did: serviceIdentity.did,
-                availableUserDomains: [],
+                availableUserDomains: availableUserDomains,
                 inviteCodeRequired: inviteCodeRequired,
                 swanProfile: profile.id
             ))
@@ -995,6 +1006,9 @@ public struct SwanHTTPServer: Sendable {
                 AppBskyActorPutPreferences.typeIdentifier,
             ])
         }
+        if inboundMigrationXRPC != nil {
+            describedMethodSet.formUnion(SwanInboundMigrationXRPCServer.methodNSIDs)
+        }
         describedMethodSet.subtract([
             ComAtprotoServerCreateAppPassword.typeIdentifier,
             ComAtprotoServerListAppPasswords.typeIdentifier,
@@ -1021,10 +1035,26 @@ public struct SwanHTTPServer: Sendable {
         // registered before the unknown-public guards and the `/xrpc/**`
         // proxy fallback. The adapter fails closed (503) when the signup
         // runtime is not assembled; a registered route is never a bare 404.
-        if let accountLifecycleXRPC {
+        if accountLifecycleXRPC != nil || inboundMigrationXRPC != nil {
             let adapter = accountLifecycleXRPC
+            let inbound = inboundMigrationXRPC
             let policy = loginClientIdentityPolicy
             router.post("/xrpc/com.atproto.server.createAccount") { request, context async -> Response in
+                if let inbound {
+                    let hasBearerAuth = request.headers[values: .authorization].contains {
+                        $0.lowercased().hasPrefix("bearer ")
+                    }
+                    if hasBearerAuth || adapter == nil {
+                        return await inbound.createAccount(
+                            request,
+                            context: context,
+                            requestBodyAdmission: requestBodyAdmission
+                        )
+                    }
+                }
+                guard let adapter else {
+                    return jsonResponseWithStatus(.badRequest, body: ["error": "InvalidRequest"])
+                }
                 let now = Date()
                 do {
                     let input: SwanCreateAccountXRPCInput = try await decodeCreateAccountBody(
@@ -1063,6 +1093,10 @@ public struct SwanHTTPServer: Sendable {
                 }
             }
         }
+        inboundMigrationXRPC?.register(
+            on: router,
+            requestBodyAdmission: requestBodyAdmission
+        )
 
         // The exact local account, identity, and canonical legacy XRPC
         // methods are all installed before OAuth and repository registration.
@@ -1084,7 +1118,8 @@ public struct SwanHTTPServer: Sendable {
         )
         actorPreferencesXRPC?.register(
             on: router,
-            requestBodyAdmission: requestBodyAdmission
+            requestBodyAdmission: requestBodyAdmission,
+            migrationLegacySessions: inboundMigrationXRPC?.sessions
         )
 
         if let authorizationServerConfiguration {
@@ -1198,7 +1233,11 @@ public struct SwanHTTPServer: Sendable {
                 registerAuthenticatedClearRecordsEndpoint(on: router, capability: authenticatedSpaceRecords)
             } else if descriptor.nsid == "com.atproto.space.importRepo",
                       let authenticatedSpaceRecords {
-                registerAuthenticatedImportRepoEndpoint(on: router, capability: authenticatedSpaceRecords)
+                registerAuthenticatedImportRepoEndpoint(
+                    on: router,
+                    capability: authenticatedSpaceRecords,
+                    inboundMigration: inboundMigrationXRPC
+                )
             } else if descriptor.nsid == ComAtprotoSpaceGetLatestCommit.typeIdentifier,
                       let authenticatedSpaceRepositorySync {
                 registerAuthenticatedGetLatestCommitEndpoint(
@@ -1254,7 +1293,8 @@ public struct SwanHTTPServer: Sendable {
                 if !installedSimpleSpaceLifecycle {
                     registerAuthenticatedSimpleSpaceLifecycleEndpoints(
                         on: router,
-                        capability: authenticatedSimpleSpaceLifecycle
+                        capability: authenticatedSimpleSpaceLifecycle,
+                        inboundMigration: inboundMigrationXRPC
                     )
                     installedSimpleSpaceLifecycle = true
                 }
@@ -1295,7 +1335,8 @@ public struct SwanHTTPServer: Sendable {
             registerPublicRepositoryMutationEndpoints(
                 on: router,
                 capability: publicRepositoryMutations,
-                servedMethods: servedPublicMethods
+                servedMethods: servedPublicMethods,
+                inboundMigration: inboundMigrationXRPC
             )
         }
         // The exact ws route beats the `com.atproto.sync.*` wildcard guard

@@ -36,6 +36,10 @@ public actor SQLitePreMigratedAccountDirectory:
     public nonisolated let publicRepositorySpoolAdmission: PublicRepositorySpoolAdmission
     private let dataDirectory: URL
     private var databases: [String: SQLiteAccountDatabase]
+    /// Per-account databases held for `deactivated` inbound-migrating accounts
+    /// before `activateAccount` promotes them into `databases`. Public reads,
+    /// firehose, active-only Space operations, and OAuth never consult this map.
+    private var migratingDatabases: [String: SQLiteAccountDatabase] = [:]
     private var publicReadGenerations:
         [String: SQLiteVerifiedPublicRepositoryGeneration]
     /// How many times this DID's cached public-read generation has been
@@ -177,6 +181,7 @@ public actor SQLitePreMigratedAccountDirectory:
         dataDirectory: URL,
         controlStore: any AccountControlStore,
         databases: [String: SQLiteAccountDatabase],
+        migratingDatabases: [String: SQLiteAccountDatabase] = [:],
         publicReadGenerations:
             [String: SQLiteVerifiedPublicRepositoryGeneration],
         publicIdentityVerifier: (any PublicPLCGenesisVerifying)?,
@@ -187,6 +192,7 @@ public actor SQLitePreMigratedAccountDirectory:
         self.publicIdentityVerifier = publicIdentityVerifier
         self.publicRepositorySpoolAdmission = publicCARSpoolAdmission
         self.databases = databases
+        self.migratingDatabases = migratingDatabases
         self.publicReadGenerations = publicReadGenerations
     }
 
@@ -203,13 +209,15 @@ public actor SQLitePreMigratedAccountDirectory:
         controlStore: any AccountControlStore,
         oplogRetention: Int = 10_000,
         publicIdentityVerifier: (any PublicPLCGenesisVerifying)?,
-        publicCARSpoolAdmission: PublicRepositorySpoolAdmission? = nil
+        publicCARSpoolAdmission: PublicRepositorySpoolAdmission? = nil,
+        preopenMigratingAccounts: Bool = false
     ) async throws -> SQLitePreMigratedAccountDirectory {
         guard oplogRetention > 0 else {
             throw SwanError.unavailable("authenticated space directory is unavailable")
         }
 
         var opened: [String: SQLiteAccountDatabase] = [:]
+        var openedMigrating: [String: SQLiteAccountDatabase] = [:]
         var admittedPublicReads:
             [String: SQLiteVerifiedPublicRepositoryGeneration] = [:]
         do {
@@ -253,18 +261,35 @@ public actor SQLitePreMigratedAccountDirectory:
                     throw error
                 }
             }
+            if preopenMigratingAccounts,
+               let migrationStore = controlStore as? any InboundMigrationControlStore {
+                let deactivatedDIDs = try await migrationStore.deactivatedAccountDIDs()
+                for did in deactivatedDIDs where opened[did] == nil {
+                    let databaseURL = SQLiteLayout.accountDatabase(in: dataDirectory, did: did)
+                    guard (try? requireExistingRegularDatabase(databaseURL)) != nil else {
+                        continue
+                    }
+                    let database = try await SQLiteAccountDatabase(
+                        dataDirectory: dataDirectory,
+                        did: did,
+                        oplogRetention: oplogRetention
+                    )
+                    openedMigrating[did] = database
+                }
+            }
             let admission = try publicCARSpoolAdmission
                 ?? PublicRepositorySpoolAdmission()
             return SQLitePreMigratedAccountDirectory(
                 dataDirectory: dataDirectory,
                 controlStore: controlStore,
                 databases: opened,
+                migratingDatabases: openedMigrating,
                 publicReadGenerations: admittedPublicReads,
                 publicIdentityVerifier: publicIdentityVerifier,
                 publicCARSpoolAdmission: admission
             )
         } catch {
-            await closeSilently(Array(opened.values))
+            await closeSilently(Array(opened.values) + Array(openedMigrating.values))
             throw SwanError.unavailable("authenticated space directory is unavailable")
         }
     }
@@ -523,6 +548,154 @@ public actor SQLitePreMigratedAccountDirectory:
             publishPublicReadGeneration(publicGeneration, did: did)
         } else {
             evictPublicReadGeneration(did: did)
+        }
+    }
+
+    // MARK: Inbound migration isolated database staging & promotion
+
+    /// Registers a freshly created deactivated inbound-migration account
+    /// database in the isolated `migratingDatabases` map. Public reads,
+    /// firehose, and active-only Space operations cannot observe it until
+    /// `promoteMigratingAccountToActive(did:)` runs after `activateAccount`.
+    public func registerMigratingAccount(
+        did: String,
+        database: SQLiteAccountDatabase
+    ) async throws {
+        guard !isClosed,
+              !permanentlyRevokedDIDs.contains(did),
+              AccountControlIdentifiers.isDID(did),
+              database.accountDID == did,
+              database.dataDirectory.standardizedFileURL == dataDirectory.standardizedFileURL else {
+            try? await database.close()
+            throw SwanError.unavailable("migrating account directory is unavailable")
+        }
+        guard databases[did] == nil else {
+            try? await database.close()
+            throw SwanError.conflict(expected: 0, actual: 1)
+        }
+        if let existing = migratingDatabases[did] {
+            if existing === database { return }
+            try? await database.close()
+            return
+        }
+        guard let account = try await controlStore.account(did: did),
+              account.did == did,
+              account.status == .deactivated else {
+            try? await database.close()
+            throw SwanError.unavailable("migrating account is not in deactivated state")
+        }
+        try Self.requireExistingRegularDatabase(
+            SQLiteLayout.accountDatabase(in: dataDirectory, did: did)
+        )
+        guard !isClosed, !permanentlyRevokedDIDs.contains(did) else {
+            try? await database.close()
+            throw SwanError.unavailable("migrating account directory is unavailable")
+        }
+        migratingDatabases[did] = database
+    }
+
+    /// Returns the account database for an active OR deactivated migrating
+    /// account. Used strictly by authenticated inbound-migration endpoints
+    /// (`importRepo`, `listMissingBlobs`, `checkAccountStatus`, `uploadBlob`,
+    /// `submitPlcOperation`, `activateAccount`). Never creates a database.
+    public func migrationAccountDatabase(did: String) async throws -> SQLiteAccountDatabase? {
+        guard !isClosed, !permanentlyRevokedDIDs.contains(did) else { return nil }
+        guard AccountControlIdentifiers.isDID(did) else { return nil }
+        let database = databases[did] ?? migratingDatabases[did]
+        guard let database else { return nil }
+        do {
+            try Self.requireExistingRegularDatabase(
+                SQLiteLayout.accountDatabase(in: dataDirectory, did: did)
+            )
+        } catch {
+            return nil
+        }
+        return database
+    }
+
+    /// Promotes a migrating account's database from `migratingDatabases` into
+    /// the live `databases` map after `accounts.status` has transitioned to
+    /// `.active` and the verified PLC identity chain is durably installed.
+    public func promoteMigratingAccountToActive(did: String) async throws {
+        guard !isClosed, !permanentlyRevokedDIDs.contains(did) else {
+            throw SwanError.unavailable("authenticated space directory is unavailable")
+        }
+        if let activeDB = databases[did] {
+            // Already active in live map; refresh its public read generation.
+            if let account = try await controlStore.account(did: did),
+               account.status == .active {
+                _ = try? await refreshPublicReadGeneration(account: account, database: activeDB)
+            }
+            return
+        }
+        guard let migratingDB = migratingDatabases.removeValue(forKey: did) else {
+            throw SwanError.unavailable("migrating account database is unavailable")
+        }
+        do {
+            try await admitActivatedAccount(
+                SQLiteActivatedAccountAdmission(did: did, database: migratingDB)
+            )
+        } catch {
+            // If admission failed before closing, keep the caller fail-closed.
+            throw error
+        }
+    }
+
+    /// Refreshes or evicts the public-read generation for an active account
+    /// after an in-place `importRepo` or PLC update.
+    public func refreshPublicReadGenerationAfterMigration(did: String) async {
+        guard !isClosed, let database = databases[did] else { return }
+        await refreshPublicReadGenerationAfterMutation(did: did, database: database)
+    }
+
+    /// Imports Space metadata (`com.atproto.space.importSpaceMeta`) for an
+    /// active OR deactivated migrating account holding an authenticated
+    /// full-access legacy Bearer session.
+    public func importSpaceMetaForMigration(
+        _ archive: SpaceMetaArchive,
+        subjectDID: String
+    ) async throws {
+        guard archive.space.authority == subjectDID else {
+            throw SwanError.unauthorized("only the space authority may import space metadata")
+        }
+        guard let account = try await controlStore.account(did: subjectDID),
+              account.status == .active || account.status == .deactivated,
+              let database = try await migrationAccountDatabase(did: subjectDID) else {
+            throw SwanError.unauthorized("account repository is unavailable")
+        }
+        let authorization = AuthorizationContext.accountOAuth(
+            subject: subjectDID,
+            permissions: SwanScopePermissions(rawScopes: ["atproto"], subject: subjectDID)
+        )
+        try await database.importSpaceMeta(archive, authorization: authorization)
+        guard !isClosed else {
+            throw SwanError.unavailable("authenticated space directory is unavailable")
+        }
+    }
+
+    /// Imports Space repository records (`com.atproto.space.importRepo`) for an
+    /// active OR deactivated migrating account holding an authenticated
+    /// full-access legacy Bearer session.
+    public func importSpaceRepositoryForMigration(
+        space: SpaceURI,
+        author: String,
+        records: [SpaceRecord],
+        ltHash: Data
+    ) async throws {
+        guard let account = try await controlStore.account(did: author),
+              account.status == .active || account.status == .deactivated,
+              let database = try await migrationAccountDatabase(did: author) else {
+            throw SwanError.unauthorized("account repository is unavailable")
+        }
+        try await mapRepositoryMigrationErrors {
+            try await withRepositoryWriteLease(space: space, author: author) {
+                _ = try await database.importSpaceRepository(
+                    space: space,
+                    author: author,
+                    records: records,
+                    ltHash: ltHash
+                )
+            }
         }
     }
 
@@ -1736,6 +1909,9 @@ public actor SQLitePreMigratedAccountDirectory:
         } else if let installed = databases.removeValue(forKey: did) {
             drainingDatabases[did] = installed
             database = installed
+        } else if let migrating = migratingDatabases.removeValue(forKey: did) {
+            drainingDatabases[did] = migrating
+            database = migrating
         } else {
             return
         }
@@ -1757,8 +1933,11 @@ public actor SQLitePreMigratedAccountDirectory:
     public func close() async throws {
         guard !isClosed else { return }
         isClosed = true
-        let opened = Array(databases.values) + Array(drainingDatabases.values)
+        let opened = Array(databases.values)
+            + Array(migratingDatabases.values)
+            + Array(drainingDatabases.values)
         databases.removeAll()
+        migratingDatabases.removeAll()
         drainingDatabases.removeAll()
         for did in publicReadGenerations.keys {
             advancePublicReadPublishSequence(did: did)

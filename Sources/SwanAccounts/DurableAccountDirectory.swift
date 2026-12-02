@@ -346,6 +346,141 @@ public actor DurableAccountDirectory {
         )
     }
 
+    /// Authenticates an account password for a `deactivated` account during
+    /// inbound migration or reactivation (`com.atproto.server.createSession`).
+    /// Keeps the exact same Argon2id constant-time dummy verification path as
+    /// active login so deactivated vs unknown accounts remain indistinguishable
+    /// on bad passwords. Never admits takendown, suspended, deleting, or
+    /// deleted accounts.
+    public func authenticateForDeactivatedMigrationLogin(
+        handle: String,
+        password: String,
+        authFactorToken: String? = nil,
+        now: Date = Date()
+    ) async throws -> AccountLoginAuthenticationOutcome {
+        guard let dummyPasswordVerifier,
+              let migrationStore = store as? any InboundMigrationControlStore else {
+            throw AccountLoginAuthenticationError.unavailable
+        }
+
+        var candidate:
+            (account: AccountControlAccount, credential: AccountControlCredential)?
+        var storageUnavailable = false
+        if let canonicalHandle = try? canonicalizeHandle(handle) {
+            do {
+                if let account = try await store.account(
+                    canonicalHandle: canonicalHandle
+                ), account.status == .deactivated,
+                   account.credentialState == .configured {
+                    do {
+                        if let credential = try await migrationStore.deactivatedMigrationCredential(
+                            did: account.did
+                        ) {
+                            candidate = (account, credential)
+                        }
+                    } catch let error as AccountControlStoreError {
+                        if error == .unavailable {
+                            storageUnavailable = true
+                        }
+                    } catch {
+                        storageUnavailable = true
+                    }
+                }
+            } catch let error as AccountControlStoreError {
+                if error == .unavailable {
+                    storageUnavailable = true
+                }
+            } catch {
+                storageUnavailable = true
+            }
+        }
+
+        let proposedVerifier = candidate?.credential.verifier ?? dummyPasswordVerifier
+        if (try? passwordHasher.needsRehash(proposedVerifier)) != false {
+            candidate = nil
+        }
+        let selectedVerifier = candidate?.credential.verifier ?? dummyPasswordVerifier
+        let verified: Bool
+        do {
+            verified = try await verificationExecutor.verify(
+                password,
+                encodedHash: selectedVerifier
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw AccountLoginAuthenticationError.unavailable
+        }
+        guard !storageUnavailable else {
+            throw AccountLoginAuthenticationError.unavailable
+        }
+        guard verified, let candidate else {
+            return .rejected
+        }
+
+        do {
+            guard let finalized = try await migrationStore.finalizeDeactivatedMigrationAuthentication(
+                did: candidate.account.did,
+                expectedVerifier: candidate.credential.verifier,
+                now: now
+            ) else {
+                return .rejected
+            }
+            let activeFactors: [AuthenticationFactorMetadata]
+            do {
+                activeFactors = try await authenticationFactors?.listFactors(
+                    accountDID: finalized.account.did,
+                    now: now
+                ) ?? []
+            } catch {
+                throw AccountLoginAuthenticationError.unavailable
+            }
+            if !activeFactors.isEmpty && authFactorToken == nil {
+                return .rejected
+            }
+            if let authFactorToken {
+                guard let loginFactorTokenVerifier else {
+                    return .rejected
+                }
+                do {
+                    let strength: AuthenticationStrength
+                    if let atomicVerifier = loginFactorTokenVerifier as? any AccountLoginFactorTokenAtomicVerifying {
+                        strength = try await atomicVerifier.verifyLoginFactorTokenAtomically(
+                            token: authFactorToken,
+                            accountDID: finalized.account.did,
+                            now: now
+                        )
+                    } else {
+                        strength = try await loginFactorTokenVerifier.verifyLoginFactorToken(
+                            token: authFactorToken,
+                            accountDID: finalized.account.did,
+                            now: now
+                        )
+                    }
+                    guard activeFactors.isEmpty || allowsLoginStrength(strength, activeFactors: activeFactors) else {
+                        return .rejected
+                    }
+                    return .authenticated(AccountAuthenticationSuccess(
+                        account: finalized.account,
+                        credentialWasRehashed: false,
+                        strength: strength
+                    ))
+                } catch {
+                    return .rejected
+                }
+            }
+            return .authenticated(AccountAuthenticationSuccess(
+                account: finalized.account,
+                credentialWasRehashed: false,
+                strength: .password
+            ))
+        } catch let error as AccountLoginAuthenticationError {
+            throw error
+        } catch {
+            throw AccountLoginAuthenticationError.unavailable
+        }
+    }
+
     /// Portal management login supplies the pre-auth session that issued the
     /// factor receipt. The canonical account-only overload above remains for
     /// OAuth/legacy callers that do not have a management session cookie.

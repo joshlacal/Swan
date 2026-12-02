@@ -301,6 +301,65 @@ extension SQLiteControlDatabase: LegacySessionStore {
             )
         }
     }
+}
+
+extension SQLiteControlDatabase: MigrationLegacySessionStore {
+    public func createMigrationLegacySessionFamily(
+        familyID: String,
+        did: String,
+        accessDigest: Data,
+        accessExpiresAt: Date,
+        refreshDigest: Data,
+        refreshExpiresAt: Date,
+        now: Date
+    ) async throws {
+        guard accessDigest.count == 32, refreshDigest.count == 32 else {
+            throw SwanError.malformed("legacy session digest")
+        }
+        let createdAt = try legacySessionTimestamp(now)
+        try await withConnectionGate {
+            try await transaction {
+                let inserted = try await connection.query(
+                    """
+                    INSERT INTO legacy_session_families
+                        (family_id, did, app_password_id, created_at)
+                    SELECT ?, account.did, NULL, ?
+                    FROM accounts AS account
+                    WHERE account.did = ?
+                      AND account.status IN ('active', 'deactivated')
+                    RETURNING family_id
+                    """,
+                    [
+                        .text(familyID),
+                        .integer(createdAt),
+                        .text(did),
+                    ]
+                )
+                guard let row = inserted.first else {
+                    throw AccountControlStoreError.invalidTransition
+                }
+                guard inserted.count == 1,
+                      row.column("family_id")?.string == familyID else {
+                    throw AccountControlStoreError.malformedRecord
+                }
+                try await insertLegacyToken(
+                    digest: accessDigest,
+                    familyID: familyID,
+                    kind: .access,
+                    expiresAt: accessExpiresAt
+                )
+                try await insertLegacyToken(
+                    digest: refreshDigest,
+                    familyID: familyID,
+                    kind: .refresh,
+                    expiresAt: refreshExpiresAt
+                )
+            }
+        }
+    }
+}
+
+extension SQLiteControlDatabase {
 
     private func insertLegacyToken(
         digest: Data,
