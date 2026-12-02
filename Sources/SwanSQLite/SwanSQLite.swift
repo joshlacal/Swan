@@ -9445,14 +9445,19 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
             )
         }
         if case .staged = namespace {
+            // A blob copied after `com.atproto.repo.importRepo` is promoted
+            // to the public namespace first while its explicit `'staged'`
+            // upload edge is still present (still hidden from anonymous reads
+            // while the migrating account remains deactivated). Running public
+            // promotion before space promotion ensures a blob legitimately
+            // uploaded for both namespaces keeps its public edge when
+            // `promotePermissionedBlobReferences` checks public reachability,
+            // while private-only space blobs never become public without an
+            // explicit public upload.
+            try await promoteImportedPublicBlobReferenceIfExpected(cid: reference.cid)
             // A blob copied after `com.atproto.space.importRepo` is attached
             // to the spaces whose imported records reference it.
             try await promoteImportedSpaceBlobReferences(cid: reference.cid)
-            // A blob copied after `com.atproto.repo.importRepo` is promoted
-            // to the public namespace when referenced by imported public
-            // repository records (still hidden from anonymous reads while the
-            // migrating account remains deactivated).
-            try await promoteImportedPublicBlobReferenceIfExpected(cid: reference.cid)
         }
         return reference
     }

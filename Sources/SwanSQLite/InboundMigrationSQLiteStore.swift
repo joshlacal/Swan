@@ -2,6 +2,7 @@ import Crypto
 import Foundation
 import Petrel
 import PetrelCrypto
+import PetrelFirehose
 import PetrelRepo
 import SQLiteNIO
 import SwanCore
@@ -100,9 +101,30 @@ public enum InboundMigrationRepositoryImportError: Error, Sendable, Equatable {
     case invalidCAR
     case didMismatch
     case repositoryNotInstalled
+    case concurrentHeadChange
     case resourceLimitExceeded
     case signingFailed
     case storageFailure
+}
+
+/// Deterministic PLC activation metadata recovered from the durable
+/// `plc_migrated_identity_journal` + `plc_identity_operations` rows so
+/// `activateAccount` retries can idempotently resume incomplete firehose
+/// lifecycle emission after a crash or transient emitter failure.
+public struct MigratedPLCActivationMetadata: Sendable, Equatable {
+    public let terminalOperationCID: String
+    public let canonicalHandle: String
+    public let materialTime: Date
+
+    public init(
+        terminalOperationCID: String,
+        canonicalHandle: String,
+        materialTime: Date
+    ) {
+        self.terminalOperationCID = terminalOperationCID
+        self.canonicalHandle = canonicalHandle
+        self.materialTime = materialTime
+    }
 }
 
 extension SQLiteAccountDatabase {
@@ -114,6 +136,22 @@ extension SQLiteAccountDatabase {
         signingKey: P256.Signing.PrivateKey,
         limits: PublicRepositoryLimits = .standard,
         now: Date = Date()
+    ) async throws -> PublicRepositoryState {
+        try await installInboundMigratedRepository(
+            from: source,
+            signingKey: signingKey,
+            limits: limits,
+            now: now,
+            beforeCommit: nil
+        )
+    }
+
+    func installInboundMigratedRepository(
+        from source: any PublicRepositoryCARByteSource,
+        signingKey: P256.Signing.PrivateKey,
+        limits: PublicRepositoryLimits = .standard,
+        now: Date = Date(),
+        beforeCommit: (@Sendable () async throws -> Void)?
     ) async throws -> PublicRepositoryState {
         let collector = InboundMigrationCARBlockCollector(limits: limits)
         let parsed: PublicRepositoryCARParseResult
@@ -269,11 +307,32 @@ extension SQLiteAccountDatabase {
             dataCID: structural.descriptor.dataCID
         )
 
+        if let beforeCommit {
+            try await beforeCommit()
+        }
+
         try await withConnectionGate {
             try await transaction {
                 guard let lockedCurrent = try await loadPublicRepositoryStateWithoutGate(),
                       lockedCurrent.did == accountDID else {
                     throw InboundMigrationRepositoryImportError.repositoryNotInstalled
+                }
+                // Fence replacement against the exact head snapshot and
+                // monotonic revision allocator used when signing the commit so
+                // concurrent imports or normal mutations can never move the
+                // repository backwards or overwrite a newer head.
+                guard lockedCurrent.commitCID == currentState.commitCID,
+                      lockedCurrent.revision == currentState.revision,
+                      lockedCurrent.dataCID == currentState.dataCID else {
+                    throw InboundMigrationRepositoryImportError.concurrentHeadChange
+                }
+                let allocatorRows = try await connection.query(
+                    "SELECT highest_value FROM public_repository_revision_allocator WHERE singleton = 1"
+                )
+                if let lockedHighest = allocatorRows.first?.column("highest_value")?.integer,
+                   lockedHighest >= 0,
+                   UInt64(lockedHighest) >= nextRevValue {
+                    throw InboundMigrationRepositoryImportError.concurrentHeadChange
                 }
 
                 // Replace the public repository blocks with the exact reachable
@@ -376,6 +435,10 @@ extension SQLiteAccountDatabase {
         cid: String,
         now: Date
     ) async throws {
+        // Match `PublicRepositoryStore.promoteValidatedPublicBlobReferencesWithoutGate`:
+        // only blobs with an explicit public or unattached staged edge may be
+        // promoted into the public namespace. Private-only Space blobs must
+        // remain missing until explicitly uploaded via `uploadBlob`.
         let rows = try await connection.query(
             """
             SELECT p.byte_count
@@ -385,6 +448,8 @@ extension SQLiteAccountDatabase {
               AND EXISTS (
                   SELECT 1 FROM blob_namespace_references AS r
                   WHERE r.cid = p.cid
+                    AND r.namespace_kind IN ('public', 'staged')
+                    AND r.space_uri = ''
               )
             LIMIT 1
             """,
@@ -598,6 +663,60 @@ extension SQLiteAccountDatabase {
                     ]
                 )
             }
+        }
+    }
+
+    /// Returns deterministic activation metadata recorded in
+    /// `plc_migrated_identity_journal` and its adopted `plc_identity_operations`
+    /// row so `activateAccount` retries can idempotently resume firehose
+    /// emission after a crash or transient emitter error.
+    public func migratedPLCActivationMetadata() async throws -> MigratedPLCActivationMetadata? {
+        try await withReadConnectionGate {
+            let rows = try await readConnection.query(
+                """
+                SELECT j.canonical_handle, o.cid, o.created_at
+                FROM plc_migrated_identity_journal AS j
+                JOIN plc_identity_operations AS o
+                  ON o.sequence = j.adopted_sequence
+                WHERE j.singleton = 1
+                LIMIT 1
+                """
+            )
+            guard let row = rows.first,
+                  let handle = row.column("canonical_handle")?.string,
+                  let cid = row.column("cid")?.string,
+                  let createdAtMicros = row.column("created_at")?.integer,
+                  createdAtMicros >= 0 else {
+                return nil
+            }
+            return MigratedPLCActivationMetadata(
+                terminalOperationCID: cid,
+                canonicalHandle: handle,
+                materialTime: Date(timeIntervalSince1970: Double(createdAtMicros) / 1_000_000)
+            )
+        }
+    }
+
+    /// Returns whether the account-side `#sync` activation outbox row for this
+    /// inbound migration activation operation has already been durably recorded.
+    public func hasRecordedActivationSyncEvent(
+        did: String,
+        operationID: String
+    ) async throws -> Bool {
+        let sourceKey = PublicFirehoseSourceKey.syncActivation(
+            did: did,
+            operationID: operationID
+        )
+        return try await withReadConnectionGate {
+            let rows = try await readConnection.query(
+                """
+                SELECT 1 FROM public_event_outbox
+                WHERE source_key = ?
+                LIMIT 1
+                """,
+                [.text(sourceKey)]
+            )
+            return !rows.isEmpty
         }
     }
 
