@@ -263,7 +263,7 @@ public actor SQLitePreMigratedAccountDirectory:
             }
             if preopenMigratingAccounts,
                let migrationStore = controlStore as? any InboundMigrationControlStore {
-                let deactivatedDIDs = try await migrationStore.deactivatedAccountDIDs()
+                let deactivatedDIDs = try await migrationStore.pendingInboundMigrationDIDs()
                 for did in deactivatedDIDs where opened[did] == nil {
                     let databaseURL = SQLiteLayout.accountDatabase(in: dataDirectory, did: did)
                     guard (try? requireExistingRegularDatabase(databaseURL)) != nil else {
@@ -580,7 +580,7 @@ public actor SQLitePreMigratedAccountDirectory:
         }
         guard let account = try await controlStore.account(did: did),
               account.did == did,
-              account.status == .deactivated else {
+              account.hasPendingInboundMigration else {
             try? await database.close()
             throw SwanError.unavailable("migrating account is not in deactivated state")
         }
@@ -601,6 +601,10 @@ public actor SQLitePreMigratedAccountDirectory:
     public func migrationAccountDatabase(did: String) async throws -> SQLiteAccountDatabase? {
         guard !isClosed, !permanentlyRevokedDIDs.contains(did) else { return nil }
         guard AccountControlIdentifiers.isDID(did) else { return nil }
+        guard let account = try await controlStore.account(did: did),
+              account.status == .active || account.hasPendingInboundMigration else {
+            return nil
+        }
         let database = databases[did] ?? migratingDatabases[did]
         guard let database else { return nil }
         do {
@@ -659,7 +663,7 @@ public actor SQLitePreMigratedAccountDirectory:
             throw SwanError.unauthorized("only the space authority may import space metadata")
         }
         guard let account = try await controlStore.account(did: subjectDID),
-              account.status == .active || account.status == .deactivated,
+              account.hasPendingInboundMigration,
               let database = try await migrationAccountDatabase(did: subjectDID) else {
             throw SwanError.unauthorized("account repository is unavailable")
         }
@@ -674,7 +678,7 @@ public actor SQLitePreMigratedAccountDirectory:
     }
 
     /// Imports Space repository records (`com.atproto.space.importRepo`) for an
-    /// active OR deactivated migrating account holding an authenticated
+    /// pending inbound migration account holding an authenticated
     /// full-access legacy Bearer session.
     public func importSpaceRepositoryForMigration(
         space: SpaceURI,
@@ -683,7 +687,7 @@ public actor SQLitePreMigratedAccountDirectory:
         ltHash: Data
     ) async throws {
         guard let account = try await controlStore.account(did: author),
-              account.status == .active || account.status == .deactivated,
+              account.hasPendingInboundMigration,
               let database = try await migrationAccountDatabase(did: author) else {
             throw SwanError.unauthorized("account repository is unavailable")
         }

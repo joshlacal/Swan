@@ -70,7 +70,7 @@ extension SQLiteControlDatabase: ActorPreferencesStore {
             throw AccountControlStoreError.invalidInput
         }
         let statusClause = allowDeactivated
-            ? "account.status IN ('active', 'deactivated')"
+            ? "(account.status = 'active' OR (account.status = 'deactivated' AND account.inbound_migration_pending = 1))"
             : "account.status = 'active'"
         try await withConnectionGate {
             try await transaction {

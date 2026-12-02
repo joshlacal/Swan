@@ -6,7 +6,7 @@ extension SQLiteControlDatabase: PLCAccountPreparationIntentStore {
     public func reservePLCAccountPreparationIntent(
         _ intent: PLCAccountPreparationIntent
     ) async throws -> PLCAccountPreparationReservation {
-        guard intent.stage == .keysStored else {
+        guard intent.stage == .keysStored, !intent.requestID.hasPrefix("inbound-migration:") else {
             throw PLCAccountPreparationStoreError.invalidTransition
         }
         return try await withConnectionGate {
@@ -58,7 +58,10 @@ extension SQLiteControlDatabase: PLCAccountPreparationIntentStore {
             throw PLCAccountPreparationStoreError.invalidInput
         }
         return try await withConnectionGate {
-            try await loadIntentLocked(requestID: requestID)
+            try await loadIntentLocked(
+                requestID: requestID,
+                migrated: requestID.hasPrefix("inbound-migration:")
+            )
         }
     }
 
@@ -97,13 +100,15 @@ extension SQLiteControlDatabase: PLCAccountPreparationIntentStore {
     }
 
     private func loadIntentLocked(
-        requestID: String
+        requestID: String,
+        migrated: Bool = false
     ) async throws -> PLCAccountPreparationIntent? {
+        let table = migrated ? "inbound_migration_plc_intents" : "plc_account_preparation_intents"
         let rows = try await connection.query(
             """
             SELECT request_id, did, canonical_handle, pds_origin,
                    repository_revision, operation_cid, stage
-            FROM plc_account_preparation_intents WHERE request_id = ?
+            FROM \(table) WHERE request_id = ?
             """,
             [.text(requestID)]
         )

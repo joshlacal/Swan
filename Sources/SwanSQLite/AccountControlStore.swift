@@ -84,6 +84,43 @@ extension SQLiteControlDatabase {
             definition: "TEXT"
         )
 
+        try await addColumnIfMissing(
+            table: "accounts",
+            column: "inbound_migration_pending",
+            definition: "INTEGER NOT NULL DEFAULT 0 CHECK(inbound_migration_pending IN (0, 1))"
+        )
+
+        // Migrated identities are already provisioned, and their retained
+        // admission evidence must not reserve a handle for future signup.
+        _ = try await connection.query(
+            """
+            CREATE TABLE IF NOT EXISTS inbound_migration_plc_intents (
+                request_id TEXT PRIMARY KEY,
+                did TEXT NOT NULL UNIQUE,
+                canonical_handle TEXT NOT NULL,
+                pds_origin TEXT NOT NULL,
+                repository_revision TEXT NOT NULL,
+                operation_cid TEXT NOT NULL UNIQUE,
+                stage INTEGER NOT NULL CHECK(stage = 4)
+            )
+            """
+        )
+        _ = try await connection.query(
+            """
+            INSERT INTO inbound_migration_plc_intents
+                (request_id, did, canonical_handle, pds_origin, repository_revision, operation_cid, stage)
+            SELECT request_id, did, canonical_handle, pds_origin, repository_revision, operation_cid, stage
+            FROM plc_account_preparation_intents
+            WHERE request_id = 'inbound-migration:' || did AND stage = 4
+            """
+        )
+        _ = try await connection.query(
+            """
+            DELETE FROM plc_account_preparation_intents
+            WHERE request_id = 'inbound-migration:' || did AND stage = 4
+            """
+        )
+
         _ = try await connection.query(
             "UPDATE accounts SET updated_at = created_at WHERE updated_at IS NULL"
         )
@@ -2633,6 +2670,35 @@ extension SQLiteControlDatabase {
         emitting: AccountLifecycleEmission?,
         now: Date
     ) async throws -> AccountControlAccount {
+        try await transitionStatus(
+            did: did,
+            to: status,
+            declaration: declaration,
+            emitting: emitting,
+            now: now,
+            requiresPendingInboundMigration: false
+        )
+    }
+
+    public func activatePendingInboundMigration(did: String, now: Date) async throws {
+        _ = try await transitionStatus(
+            did: did,
+            to: .active,
+            declaration: .init(),
+            emitting: nil,
+            now: now,
+            requiresPendingInboundMigration: true
+        )
+    }
+
+    private func transitionStatus(
+        did: String,
+        to status: AccountControlStatus,
+        declaration: AccountLifecycleDeclaration,
+        emitting: AccountLifecycleEmission?,
+        now: Date,
+        requiresPendingInboundMigration: Bool
+    ) async throws -> AccountControlAccount {
         guard AccountControlIdentifiers.isDID(did) else {
             throw AccountControlStoreError.invalidInput
         }
@@ -2649,6 +2715,9 @@ extension SQLiteControlDatabase {
         return try await withConnectionGate {
             try await transaction {
                 let account = try await requiredAccount(did: did)
+                if requiresPendingInboundMigration, !account.hasPendingInboundMigration {
+                    throw AccountControlStoreError.invalidTransition
+                }
                 try AccountStatusTransitionPolicy.standard.validate(
                     from: account.status,
                     to: status
@@ -2684,6 +2753,7 @@ extension SQLiteControlDatabase {
                     """
                     UPDATE accounts
                     SET status = ?,
+                        inbound_migration_pending = 0,
                         updated_at = CASE
                             WHEN updated_at >= ? THEN updated_at + 1
                             ELSE ?
@@ -3345,6 +3415,7 @@ extension SQLiteControlDatabase {
     private var accountSelectSQL: String {
         """
         SELECT did, handle, status, created_at, updated_at, password_verifier,
+               inbound_migration_pending,
                signing_key_generation, signing_key_reference,
                rotation_key_generation, rotation_key_reference,
                public_genesis_commit_cid,
@@ -3405,7 +3476,8 @@ extension SQLiteControlDatabase {
                 rotationKey: rotationKey,
                 publicGenesisCommitCID: publicGenesisCommitCID,
                 tombstone: tombstone,
-                export: export
+                export: export,
+                hasPendingInboundMigration: row.column("inbound_migration_pending")?.integer == 1
             )
         } catch {
             throw AccountControlStoreError.malformedRecord
@@ -3620,9 +3692,14 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
                         WHERE invite_digest = ?
                           AND redeemed_at IS NULL
                           AND (expires_at IS NULL OR expires_at > ?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM signup_invite_reservations AS reservation
+                              WHERE reservation.invite_digest = signup_invites.invite_digest
+                                AND reservation.reserved_until > ?
+                          )
                         LIMIT 1
                         """,
-                        [blob(inviteDigest), .integer(timestamp)]
+                        [blob(inviteDigest), .integer(timestamp), .integer(timestamp)]
                     )
                     guard available.count == 1 else {
                         throw InboundMigrationControlError.invalidInviteCode
@@ -3634,13 +3711,13 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
                     """
                     INSERT INTO accounts(
                         did, handle, status, created_at, updated_at,
-                        password_verifier,
+                        password_verifier, inbound_migration_pending,
                         signing_key_generation, signing_key_reference,
                         rotation_key_generation, rotation_key_reference,
                         public_genesis_commit_cid,
                         tombstone_declared_at, tombstone_reason,
                         export_declared_at, export_reference
-                    ) VALUES (?, ?, 'deactivated', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)
+                    ) VALUES (?, ?, 'deactivated', ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)
                     """,
                     [
                         .text(registration.did),
@@ -3672,12 +3749,18 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
                         WHERE invite_digest = ?
                           AND redeemed_at IS NULL
                           AND (expires_at IS NULL OR expires_at > ?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM signup_invite_reservations AS reservation
+                              WHERE reservation.invite_digest = signup_invites.invite_digest
+                                AND reservation.reserved_until > ?
+                          )
                         RETURNING invite_digest
                         """,
                         [
                             .integer(timestamp),
                             .text(registration.did),
                             blob(inviteDigest),
+                            .integer(timestamp),
                             .integer(timestamp),
                         ]
                     )
@@ -3691,10 +3774,10 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
         }
     }
 
-    public func deactivatedAccountDIDs() async throws -> [String] {
+    public func pendingInboundMigrationDIDs() async throws -> [String] {
         try await withConnectionGate {
             let rows = try await connection.query(
-                "SELECT did, status FROM accounts WHERE status = 'deactivated' ORDER BY did"
+                "SELECT did, status FROM accounts WHERE status = 'deactivated' AND inbound_migration_pending = 1 ORDER BY did"
             )
             var result: [String] = []
             var previous: String?
@@ -3729,9 +3812,14 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
                 WHERE invite_digest = ?
                   AND redeemed_at IS NULL
                   AND (expires_at IS NULL OR expires_at > ?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM signup_invite_reservations AS reservation
+                              WHERE reservation.invite_digest = signup_invites.invite_digest
+                                AND reservation.reserved_until > ?
+                          )
                 LIMIT 1
                 """,
-                [blob(digest), .integer(nowMicros)]
+                [blob(digest), .integer(nowMicros), .integer(nowMicros)]
             )
             return !rows.isEmpty
         }
@@ -3808,7 +3896,7 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
                 """
                 SELECT password_verifier, updated_at
                 FROM accounts
-                WHERE did = ? AND status = 'deactivated'
+                WHERE did = ? AND status = 'deactivated' AND inbound_migration_pending = 1
                 """,
                 [.text(did)]
             )
@@ -3839,7 +3927,7 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
                 )
                 guard let row = rows.first else { return nil }
                 let account = try decodeAccount(row)
-                guard account.status == .deactivated,
+                guard account.hasPendingInboundMigration,
                       try optionalText(row, "password_verifier") == expectedVerifier else {
                     return nil
                 }
@@ -3854,16 +3942,19 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
     public func installMigratedPLCPreparationIntent(
         _ intent: PLCAccountPreparationIntent
     ) async throws {
-        guard intent.stage == .submitted else {
+        guard intent.stage == .submitted, intent.requestID == "inbound-migration:\(intent.did)" else {
             throw PLCAccountPreparationStoreError.invalidTransition
         }
         try await withConnectionGate {
             try await transaction {
+                guard try await requiredAccount(did: intent.did).hasPendingInboundMigration else {
+                    throw PLCAccountPreparationStoreError.invalidTransition
+                }
                 let existingRows = try await connection.query(
                     """
                     SELECT request_id, did, canonical_handle, pds_origin,
                            repository_revision, operation_cid, stage
-                    FROM plc_account_preparation_intents
+                    FROM inbound_migration_plc_intents
                     WHERE request_id = ?
                     """,
                     [.text(intent.requestID)]
@@ -3885,7 +3976,7 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
                 }
                 _ = try await connection.query(
                     """
-                    INSERT INTO plc_account_preparation_intents(
+                    INSERT INTO inbound_migration_plc_intents(
                         request_id, did, canonical_handle, pds_origin,
                         repository_revision, operation_cid, stage
                     ) VALUES (?, ?, ?, ?, ?, ?, ?)

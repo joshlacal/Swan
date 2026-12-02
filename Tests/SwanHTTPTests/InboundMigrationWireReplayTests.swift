@@ -83,6 +83,29 @@ private actor MockMigrationPLCClient: PLCClient {
     }
 }
 
+private actor WireReplayCustomHandleVerifier: PLCHandleVerifying {
+    private(set) var verificationCount = 0
+
+    func verify(
+        plcState: PLCDocumentData,
+        expectedDID: String,
+        handle: String,
+        pdsOrigin: String
+    ) async throws -> VerifiedATHandleIdentity {
+        guard handle == "erin.example.org" else {
+            throw ATHandleVerificationError.verificationFailed
+        }
+        let result = try await StaticLaboratoryHandleVerifier().verify(
+            plcState: plcState,
+            expectedDID: expectedDID,
+            handle: handle,
+            pdsOrigin: pdsOrigin
+        )
+        verificationCount += 1
+        return result
+    }
+}
+
 private actor WireReplayCARSink: PublicRepositoryCARByteSink {
     private(set) var data = Data()
 
@@ -327,6 +350,7 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
     private func makeHarness(
         existingRoot: URL? = nil,
         existingPLC: MockMigrationPLCClient? = nil,
+        customHandleVerifier: (any PLCHandleVerifying)? = nil,
         lifecycleEmitterFactory: ((SQLiteControlDatabase, SQLitePreMigratedAccountDirectory) -> any PublicLifecycleEventEmitting)? = nil
     ) async throws -> Harness {
         let root: URL
@@ -442,6 +466,7 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
                 sessions: legacySessions,
                 inviteService: inviteService,
                 plcClient: plcClient,
+                customHandleVerifier: customHandleVerifier,
                 didWebFetcher: nil,
                 lifecycleEmitter: lifecycleEmitter,
                 loginClientIdentityPolicy: .direct,
@@ -2381,7 +2406,8 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
         //     cutover at gen 1) can rotate its PLC keys to generation 2 via
         //     `PLCAccountRotationService.rotate(did:)` AND still passes cold-restart
         //     public repository admission.
-        let harness = try await makeHarness()
+        let handleVerifier = WireReplayCustomHandleVerifier()
+        let harness = try await makeHarness(customHandleVerifier: handleVerifier)
         let activeHarness = NIOLockedValueBox<Harness?>(harness)
         addTeardownBlock {
             if let h = activeHarness.withLockedValue({ let v = $0; $0 = nil; return v }) {
@@ -2431,7 +2457,7 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
                 ],
                 body: try self.jsonBody([
                     "did": oldIdentity.did,
-                    "handle": "erin.swan.place",
+                    "handle": "erin.example.org",
                     "email": "erin@example.com",
                     "password": "ErinPassword!2026",
                     "inviteCode": inviteCode,
@@ -2656,6 +2682,38 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
             ) { response in
                 XCTAssertEqual(response.status, .ok)
             }
+
+            let beforeReactivation = try await activeDB.migratedPLCIdentityJournal()
+            let historyBeforeReactivation = try await activeDB.publicPLCOperationHistory()
+            _ = try await harness.control.transitionStatus(
+                did: oldIdentity.did,
+                to: .deactivated,
+                declaration: .init(),
+                emitting: nil,
+                now: Date().addingTimeInterval(61)
+            )
+            do {
+                _ = try await harness.legacySessions.issueForMigration(did: oldIdentity.did)
+                XCTFail("operator-deactivated accounts must not get migration sessions")
+            } catch let error as AccountControlStoreError {
+                XCTAssertEqual(error, .invalidTransition)
+            }
+            _ = try await harness.control.transitionStatus(
+                did: oldIdentity.did,
+                to: .active,
+                declaration: .init(),
+                emitting: nil,
+                now: Date().addingTimeInterval(62)
+            )
+
+            let verifiedHandleCount = await handleVerifier.verificationCount
+            XCTAssertEqual(verifiedHandleCount, 2)
+
+            let afterReactivation = try await activeDB.migratedPLCIdentityJournal()
+            let historyAfterReactivation = try await activeDB.publicPLCOperationHistory()
+            XCTAssertEqual(afterReactivation, beforeReactivation)
+            XCTAssertEqual(historyAfterReactivation, historyBeforeReactivation)
+            XCTAssertEqual(historyAfterReactivation.last?.signingKeyGeneration, 2)
         }
 
         // Cold restart after migrating + rotating keys to generation 2 -> public read admission passes!
@@ -2681,7 +2739,7 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(response.status, .ok)
                 let json = try self.decodeJSON(response.body)
                 XCTAssertEqual(json["did"] as? String, oldIdentity.did)
-                XCTAssertEqual(json["handle"] as? String, "erin.swan.place")
+                XCTAssertEqual(json["handle"] as? String, "erin.example.org")
             }
             try await client.execute(
                 uri: "/xrpc/com.atproto.repo.getRecord?repo=\(oldIdentity.did)&collection=app.bsky.feed.post&rkey=3l66666666662",

@@ -44,16 +44,12 @@ private struct AuthenticatedImportSpaceMetaHandler {
            let authHeader = request.headers[values: .authorization].first,
            request.headers[values: .authorization].count == 1 {
             let parts = authHeader.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
-            if parts.count == 2, parts[0].lowercased() == "bearer", !parts[1].isEmpty {
-                let principal: DurableLegacySessionService.MigrationSessionPrincipal
-                do {
-                    principal = try await inboundMigration.sessions.authorizeForMigration(
-                        accessJWT: String(parts[1]),
-                        requireFullAccess: true
-                    )
-                } catch {
-                    throw AuthenticatedSimpleSpaceLifecycleFailure.denied
-                }
+            if parts.count == 2, parts[0].lowercased() == "bearer", !parts[1].isEmpty,
+               let principal = try? await inboundMigration.sessions.authorizeForMigration(
+                   accessJWT: String(parts[1]),
+                   requireFullAccess: true
+               ),
+               !principal.isActive {
                 let archive: SpaceMetaArchive
                 do {
                     archive = try SpaceMetaSTARCodec.decode(bytes)

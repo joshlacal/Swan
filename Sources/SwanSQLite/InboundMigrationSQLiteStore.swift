@@ -255,16 +255,11 @@ extension SQLiteAccountDatabase {
                 throw InboundMigrationRepositoryImportError.invalidCAR
             }
             let recordURI = "at://\(accountDID)/\(entry.path.collection)/\(entry.path.recordKey)"
-            let extractedCIDs: [CID]
-            if let publicRecord = try? PublicRepositoryRecordCodec.publicRecord(
-                from: decoded,
+            let extractedCIDs = Self.inboundBlobCIDs(
+                in: decoded,
                 collection: entry.path.collection,
                 limits: limits
-            ) {
-                extractedCIDs = PublicRepositoryRecordCodec.publicBlobCIDs(in: publicRecord)
-            } else {
-                extractedCIDs = Self.extractBlobCIDsFallback(from: decoded)
-            }
+            )
             for blobCID in extractedCIDs {
                 let dedupeKey = "\(blobCID.string)\u{1F}\(recordURI)"
                 if seenBlobPairs.insert(dedupeKey).inserted {
@@ -492,11 +487,7 @@ extension SQLiteAccountDatabase {
               let value = try? RepositoryMSTValidation.decodeRecordBlock(blockBytes, for: path) else {
             return false
         }
-        if let record = try? PublicRepositoryRecordCodec.publicRecord(from: value, collection: collection),
-           PublicRepositoryRecordCodec.publicBlobCIDs(in: record).contains(where: { $0.string == blobCID }) {
-            return true
-        }
-        return Self.extractBlobCIDsFallback(from: value).contains(where: { $0.string == blobCID })
+        return Self.inboundBlobCIDs(in: value, collection: collection).contains { $0.string == blobCID }
     }
 
     private func promoteStagedPublicBlobWithoutGate(
@@ -853,10 +844,17 @@ extension SQLiteAccountDatabase {
         now: Date
     ) async throws -> String {
         let currentValue = try Self.decodeInboundRevisionValue(currentRevision)
-        let importedValue = (try? Self.decodeInboundRevisionValue(importedRevision)) ?? 0
+        let importedValue = try Self.decodeInboundRevisionValue(importedRevision)
         let wallMicros = UInt64(max(0, Int64(now.timeIntervalSince1970 * 1_000_000)))
         let maxMicros = UInt64(Int64.max) >> 10
         let wallValue = min(wallMicros, maxMicros) << 10
+        // Allow a small clock skew without letting an import effectively
+        // exhaust the durable revision allocator.
+        let maximumImportClockSkewMicroseconds: UInt64 = 5 * 60 * 1_000_000
+        let maximumImportMicros = min(wallMicros + maximumImportClockSkewMicroseconds, maxMicros)
+        guard importedValue <= ((maximumImportMicros << 10) | 1_023) else {
+            throw InboundMigrationRepositoryImportError.invalidCAR
+        }
         let allocatorValue = try await withReadConnectionGate { () -> UInt64 in
             let rows = try await readConnection.query(
                 "SELECT highest_value FROM public_repository_revision_allocator WHERE singleton = 1"
@@ -893,13 +891,20 @@ extension SQLiteAccountDatabase {
         return value
     }
 
-    private static func extractBlobCIDsFallback(from value: ATProtocolValueContainer) -> [CID] {
-        var byString: [String: CID] = [:]
+    private static func inboundBlobCIDs(
+        in value: ATProtocolValueContainer,
+        collection: String,
+        limits: PublicRepositoryLimits = .standard
+    ) -> [CID] {
+        let record = try? PublicRepositoryRecordCodec.publicRecord(
+            from: value, collection: collection, limits: limits
+        )
+        var blobs = Set(record.map { PublicRepositoryRecordCodec.publicBlobCIDs(in: $0) } ?? [])
         func visit(_ node: ATProtocolValueContainer, depth: Int) {
             guard depth <= 64 else { return }
             switch node {
-            case let .link(link) where link.cid.codec == .raw:
-                byString[link.cid.string] = link.cid
+            case let .link(link) where record == nil && link.cid.codec == .raw:
+                blobs.insert(link.cid)
             case let .array(items):
                 for item in items { visit(item, depth: depth + 1) }
             case let .object(fields):
@@ -907,7 +912,7 @@ extension SQLiteAccountDatabase {
                    case .string = fields["mimeType"],
                    let cid = try? CID.parse(cidString),
                    cid.codec == .raw {
-                    byString[cid.string] = cid
+                    blobs.insert(cid)
                 }
                 for child in fields.values { visit(child, depth: depth + 1) }
             case let .unknownType(_, inner):
@@ -917,7 +922,7 @@ extension SQLiteAccountDatabase {
             }
         }
         visit(value, depth: 0)
-        return byString.keys.sorted().compactMap { byString[$0] }
+        return blobs.sorted { $0.string < $1.string }
     }
 
     private static func encodeInboundRevisionValue(_ raw: UInt64) -> String {

@@ -139,8 +139,8 @@ public protocol InboundMigrationControlStore: Sendable {
         now: Date
     ) async throws -> AccountControlAccount
 
-    /// Returns DIDs of accounts currently in `deactivated` status in sorted order.
-    func deactivatedAccountDIDs() async throws -> [String]
+    /// Returns pending inbound migration DIDs in sorted order.
+    func pendingInboundMigrationDIDs() async throws -> [String]
 
     /// Returns `true` when the invite digest exists, is unredeemed, and is not
     /// expired at `now`. Used as a pre-check before provisioning account keys;
@@ -159,14 +159,14 @@ public protocol InboundMigrationControlStore: Sendable {
     ) async throws -> Bool
 
     /// Loads the stored password verifier strictly for a `deactivated` account
-    /// during inbound migration / reactivation login. Never returns verifiers
+    /// while inbound migration is pending. Never returns verifiers
     /// for active, takendown, suspended, deleting, or deleted accounts.
     func deactivatedMigrationCredential(
         did: String
     ) async throws -> AccountControlCredential?
 
     /// Finalizes a password authentication specifically for a `deactivated`
-    /// account during inbound migration / reactivation. Never accepts
+    /// account while inbound migration is pending. Never accepts
     /// takendown, suspended, deleting, or deleted accounts.
     func finalizeDeactivatedMigrationAuthentication(
         did: String,
