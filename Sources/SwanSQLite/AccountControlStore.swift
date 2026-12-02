@@ -3947,6 +3947,9 @@ extension SQLiteControlDatabase: InboundMigrationControlStore {
         }
         try await withConnectionGate {
             try await transaction {
+                guard try await requiredAccount(did: intent.did).hasPendingInboundMigration else {
+                    throw PLCAccountPreparationStoreError.invalidTransition
+                }
                 let existingRows = try await connection.query(
                     """
                     SELECT request_id, did, canonical_handle, pds_origin,

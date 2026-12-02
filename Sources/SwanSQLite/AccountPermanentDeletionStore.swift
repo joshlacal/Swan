@@ -572,8 +572,12 @@ extension SQLiteControlDatabase: AccountDeletionControlStore {
                    repository_revision
             FROM plc_account_preparation_intents
             WHERE did = ?
+            UNION ALL
+            SELECT request_id, canonical_handle, pds_origin, repository_revision
+            FROM inbound_migration_plc_intents
+            WHERE did = ?
             """,
-            [.text(did)]
+            [.text(did), .text(did)]
         )
         guard intentRows.count <=
                 AccountDeletionJob.maximumStagingKeyBindings else {
@@ -651,6 +655,10 @@ extension SQLiteControlDatabase: AccountDeletionControlStore {
             [.text(did)]
         )
         _ = try await connection.query(
+            "DELETE FROM inbound_migration_plc_intents WHERE did = ?",
+            [.text(did)]
+        )
+        _ = try await connection.query(
             "DELETE FROM plc_credential_key_continuity WHERE issuer = ?",
             [.text(did)]
         )
@@ -660,6 +668,7 @@ extension SQLiteControlDatabase: AccountDeletionControlStore {
             UPDATE accounts
             SET handle = ?,
                 status = 'deleting',
+                inbound_migration_pending = 0,
                 updated_at = ?,
                 password_verifier = NULL,
                 signing_key_generation = NULL,
@@ -825,7 +834,7 @@ extension SQLiteControlDatabase: AccountDeletionControlStore {
             SELECT status, handle, password_verifier,
                    signing_key_generation, signing_key_reference,
                    rotation_key_generation, rotation_key_reference,
-                   public_genesis_commit_cid
+                   public_genesis_commit_cid, inbound_migration_pending
             FROM accounts
             WHERE did = ?
             """,
@@ -842,7 +851,8 @@ extension SQLiteControlDatabase: AccountDeletionControlStore {
               deletionIsNull(account, "signing_key_reference"),
               deletionIsNull(account, "rotation_key_generation"),
               deletionIsNull(account, "rotation_key_reference"),
-              deletionIsNull(account, "public_genesis_commit_cid") else {
+              deletionIsNull(account, "public_genesis_commit_cid"),
+              account.column("inbound_migration_pending")?.integer == 0 else {
             throw AccountDeletionStoreError.malformedRecord
         }
         for (table, predicate) in [
@@ -852,6 +862,7 @@ extension SQLiteControlDatabase: AccountDeletionControlStore {
             ("account_email_tokens", "did = ?"),
             ("account_email_delivery_outbox", "did = ?"),
             ("plc_account_preparation_intents", "did = ?"),
+            ("inbound_migration_plc_intents", "did = ?"),
             ("plc_credential_key_continuity", "issuer = ?"),
             ("account_deletion_staging_keys", "did = ?"),
         ] {
