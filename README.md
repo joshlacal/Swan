@@ -25,7 +25,7 @@ Swan is organized around the following subsystems:
   - All SQLite databases operate in WAL mode with `PRAGMA foreign_keys = ON`.
 - **Blob and key storage:** Content-addressed public and private blobs are stored in `blobs/`. Encrypted key envelopes protected by a Key Encryption Key (KEK) reside in `keys/`.
 - **Authentication and identity:** OAuth 2.1 with DPoP, scoped app passwords, Argon2id password hashing, and second-factor authentication using TOTP and WebAuthn passkeys.
-- **Account portal:** SvelteKit frontend in `web/`, served at `/account` and styled with daisyUI.
+- **Account portal & inbound migration:** SvelteKit frontend in `web/`, served at `/account`, plus invite-gated inbound PDS account migration (`#13`) preserving PLC rotation history, Spaces Public Beta data, and account deletion cleanup.
 - **XRPC proxy:** Namespace-based proxy routing for `app.bsky.*`, `chat.bsky.*`, `tools.ozone.*`, and moderation endpoints, with destination dispatch via the `atproto-proxy` header.
 
 ## Build and run
