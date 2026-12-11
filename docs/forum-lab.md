@@ -57,8 +57,8 @@ The `thread` subcommand acts as a consumer client (such as Carol reading the for
 
 1. Mints a single-use delegation token at the consumer's home PDS.
 2. Exchanges the delegation token at the space authority for a single space read credential.
-3. Discovers the authorized writer set by querying `com.atproto.space.listRepos` on the authority.
-4. For each writer repository, fetches, cryptographically verifies (checking signed commits and LtHash commitments), and durably applies incremental operations from the writer's host using the space credential. If incremental history is unavailable, it falls back to full-CAR repository recovery.
+3. Discovers the authorized writer set by querying `com.atproto.space.listWriters` on the authority.
+4. For each writer repository, fetches, cryptographically verifies (checking response MACs and repository commitments), and durably applies incremental operations from the writer's host using the space credential. If incremental history is unavailable, it falls back to full STAR snapshot recovery.
 5. Merges records from all writers into a single conversation thread, renders the thread to standard output, and writes a sanitized verification artifact.
 
 ```sh
@@ -66,7 +66,7 @@ export SWAN_LAB_CONSUMER_HANDLE=carol.pds.test
 install -m 0600 /dev/stdin /tmp/consumer.password <<'EOF'
 consumer-password
 EOF
-export SWAN_LAB_PERMISSIONED_COMMIT_KEY=... # base64url secp256k1 writer public key
+export SWAN_LAB_KEM_KEYS_FILE=/path/to/writer-kem-keys.json
 
 swift run swan lab forum thread \
   --consumer-url https://pds.test \
@@ -81,7 +81,7 @@ swift run swan lab forum thread \
 #### Writer host and key resolution
 
 - **Writer host discovery:** The syncer resolves each writer host from the writer DID's `#atproto_pds` service endpoint in PLC, or from explicit `--writer-host <did>=<url>` command-line overrides.
-- **Commit signature verification:** Set `SWAN_LAB_PERMISSIONED_COMMIT_KEY` to supply a global public key for verifying writer repository commits. When writers use distinct keys, append the writer's public key to the host override as `--writer-host <did>=<url>:<did:key:z...>` to override the global verification key for that specific writer.
+- **Writer keys.** Set `SWAN_LAB_KEM_KEYS_FILE` to a JSON object mapping each writer DID to its P-256 `did:key` key-agreement public key. A single-writer lab can set `SWAN_LAB_KEM_PUBLIC_KEY` instead. The native verifier uses this key for the response MAC.
 - **Output artifact:** The `--output` file is written with `0600` permissions. It contains counts, DIDs, record CIDs, and post text. Credentials, tokens, and private keys are never written to the output file.
 
 ## Thread merge semantics

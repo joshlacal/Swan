@@ -9,20 +9,19 @@ To build, verify, and run local development commands:
 ```sh
 swift test
 swift run swan verify
-swift run swan serve --data-directory .swan-data
 ```
 
-To run an offline semantic test:
+For a local server health check, use the [loopback setup](../README.md#local-instance-setup). To exercise the local storage engine offline, run this command.
 
 ```sh
 swift run swan lab semantic --output /tmp/swan-semantic.json
 ```
 
-To run a live host-to-host test (tokens are read from owner-only mounted files):
+For a public round trip, set `REPOSITORY_DID`, `SWAN_LAB_PRODUCER_URL` and `SWAN_LAB_CONSUMER_URL` to the disposable test account and host URLs. Supply the two tokens in owner-only files. The example writes the record key supplied by the fixture.
 
 ```sh
-swift run swan lab live --mode public --body-file ./fixtures/public-put.json \
-  --repository did:plc:... --collection app.bsky.feed.post --rkey fixture-1 \
+swift run swan lab live --mode public --body-file ./fixtures/public-oauth-placeholder.json \
+  --repository "$REPOSITORY_DID" --collection app.bsky.feed.post --rkey 3jzfcwq7jrs2a \
   --producer-auth bearer --producer-token-file /run/secrets/swan/producer.token \
   --consumer-auth bearer --consumer-token-file /run/secrets/swan/consumer.token \
   --output /tmp/swan-live-public.json
@@ -64,7 +63,7 @@ The output artifact records only HTTP statuses, CIDs, response digests, and sani
 
 ### Incremental sync verification
 
-To verify the terminal incremental-sync page and its reader-bound commit, add `--permissioned-list-ops`. The verifier recomputes the LtHash commitment, content-binding MAC, and author context signature. Provide the repository author's public key through the `SWAN_LAB_PERMISSIONED_COMMIT_KEY` environment variable (as base64url-encoded secp256k1 bytes).
+Add `--permissioned-list-ops` to verify the incremental sync result and the commit returned with it. The native verifier uses the writer's P-256 key-agreement key for the response MAC. For a disposable lab, set `SWAN_LAB_KEM_KEYS_FILE` to a JSON file mapping writer DIDs to their `did:key` public keys, or `SWAN_LAB_KEM_PUBLIC_KEY` when a single writer key suffices.
 
 The pinned TypeScript reference implementation returns HTTP 500 when `listRepoOps` includes record values because its joined SQLite query leaves the `space` column ambiguous. To exercise its supported metadata-only form, pass `--permissioned-list-ops-exclude-values`. The artifact records `syncValuesIncluded: false` to make this limitation explicit. Swan's own endpoint is fully value-capable and is covered by its HTTP test suite.
 
@@ -73,8 +72,8 @@ The pinned TypeScript reference implementation returns HTTP 500 when `listRepoOp
 To run the stateful permissioned alpha gate, add `--permissioned-stateful-matrix` to `lab live --mode permissioned`. This exercises the full create-and-read flow and requires:
 - Explicit write and read CID convergence.
 - Matching `listRepoOps` operation CID and revision.
-- A verified signed LtHash commitment matching the full-CAR recovery commitment.
-- Correctly recovered CAR records.
+- A verified commit matching the LtHash commitment recomputed from the STAR snapshot.
+- Correctly recovered STAR records.
 
 The stateful matrix automatically enables terminal verifiers and requires value-bearing incremental sync pages. The `--permissioned-list-ops-exclude-values` flag is a separate metadata-only compatibility smoke test for the stock pinned TypeScript branch; it records `syncValuesIncluded: false` and must not be combined with `--permissioned-stateful-matrix`.
 
@@ -84,9 +83,9 @@ The default Compose service uses the unmodified, byte-for-byte pinned TypeScript
 
 The wrapper applies a checksum-pinned recovery overlay to a disposable image without modifying `.interop-cache` or the reference source checkout. Results from this overlay represent qualified recovery evidence, not evidence of upstream image support.
 
-### Full-CAR recovery verification
+### Full STAR snapshot verification
 
-Pass `--permissioned-get-repo` to stream and verify the full two-root recovery CAR from the selected permissioned repository host. It uses the explicit repository-author key pin and records only the HTTP status, record count, and commitment in the artifact.
+Pass `--permissioned-get-repo` to stream and verify the full STAR snapshot from the selected permissioned repository host. It verifies the repository commitment and response MAC and records only the HTTP status, record count, and commitment in the artifact.
 
 ## Public repository import testing
 
@@ -139,7 +138,7 @@ The harness creates a fresh reference PDS account, rebuilds the project-scoped S
 
 Set `SWAN_DYNAMIC_DELEGATION_NO_BUILD=1` if the project image already reflects the current checkout. The harness never modifies the checked-in notification configuration and restores the Compose Swan container on success, failure, or interruption.
 
-To include value-bearing incremental sync and two-root full-CAR recovery in the cross-host verification:
+To include value-bearing incremental sync and full STAR recovery in the cross-host verification:
 1. Start the disposable project with the checksum-pinned recovery overlay.
 2. Run the acceptance script with stateful mode enabled:
 
@@ -259,7 +258,7 @@ The scenario executes the following sequence:
 3. Verifies a pending outbox record in SQLite and terminates the seed process.
 4. Starts an intercepting loopback proxy.
 5. Launches Swan with outbox delivery enabled.
-6. The proxy intercepts `notifyWrite`, drops the first successful delivery acknowledgement, and forwards the second attempt.
+6. The proxy intercepts `notifyRepoUpdate`, drops the first successful delivery acknowledgement, and forwards the second attempt.
 7. Verifies that the sender outbox drains completely in SQLite while the authority records exactly one receipt.
 8. Restarts Swan without the proxy and verifies consistent state.
 

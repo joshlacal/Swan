@@ -344,7 +344,7 @@ When an inbound request under `/xrpc/**` matches no exact local route, Swan eval
 
 ## Permissioned spaces plane
 
-Swan implements the `permissioned-data-0016-2026-10-29` profile for access-controlled collaborative data spaces. All endpoints are mounted under `/xrpc/`. Space references are `at:space/{spaceDid}/{spaceType}/{skey}` URIs (records in a space: `at:space/{spaceDid}/{spaceType}/{skey}/{authorDid}/{collection}/{rkey}`), not bare DIDs; the spaces alpha form `at://{spaceDid}/space/...` and handle authorities are rejected with `400 InvalidRequest`. A space has exactly one policy, a tagged object whose `$type` is `com.atproto.personalspace.policy`, `com.atproto.memberspace.policy` or `com.atproto.managedspace.policy`. The retired `com.atproto.simplespace.*` routes answer `404 Not Found` and are never proxied.
+Swan implements the `permissioned-data-0016-2026-11-12` profile for access-controlled collaborative data spaces. XRPC methods are mounted under `/xrpc/`. The [method registry](../Sources/SwanSpacesWire/SwanSpacesWire.swift) lists request types, encodings and declared errors. The [migration notes](migrations/2026-11-12-spaces.md) describe the wire cutover. Space references are `at:space/{spaceDid}/{spaceType}/{skey}` URIs (records in a space: `at:space/{spaceDid}/{spaceType}/{skey}/{authorDid}/{collection}/{rkey}`), not bare DIDs; the spaces alpha form `at://{spaceDid}/space/...` and handle authorities are rejected with `400 InvalidRequest`. A space has exactly one policy, a tagged object whose `$type` is `com.atproto.personalspace.policy`, `com.atproto.memberspace.policy` or `com.atproto.managedspace.policy`. The retired `com.atproto.simplespace.*` routes answer `404 Not Found` and are never proxied.
 
 ### Space lifecycle (`com.atproto.space.*`)
 
@@ -381,7 +381,7 @@ Swan implements the `permissioned-data-0016-2026-10-29` profile for access-contr
 - **Request Body**: `{ "space": "<space-ref>", "repo": "<caller DID>" }`. Deletes every record of the caller's repo in the space at a new `rev`; the authority's published `com.atproto.space.policy` and `com.atproto.memberspace.member` records are kept and need no grant. A no-op when there is nothing to delete. Responds `{}`.
 
 #### `com.atproto.space.importRepo`
-- **Method**: `POST`, `Content-Type: application/octet-stream`, body up to 64 MiB; **Authentication**: the repo's own account (OAuth), with a `create` grant for every imported collection.
+- **Method**: `POST`, `Content-Type: application/vnd.dasl.star`, body up to 64 MiB; **Authentication**: the repo's own account (OAuth), with a `create` grant for every imported collection.
 - **Request Body**: a `getRepo` STAR archive whose commit names the caller. The records and the `data` digest are verified, then the repo is replaced at a new `rev`. Importing into the caller's own space before `importSpaceMeta` is 400 `SpaceNotFound`.
 
 #### `com.atproto.space.exportSpaceMeta`
@@ -389,20 +389,20 @@ Swan implements the `permissioned-data-0016-2026-10-29` profile for access-contr
 - **Response**: an `atproto-space-meta` STAR archive (policy, members, writer set with space revisions).
 
 #### `com.atproto.space.importSpaceMeta`
-- **Method**: `POST`, `Content-Type: application/octet-stream`; **Authentication**: space owner (`manage=create` and `manage=update`).
+- **Method**: `POST`, `Content-Type: application/vnd.dasl.star`; **Authentication**: space owner (`manage=create` and `manage=update`).
 - **Request Body**: an `exportSpaceMeta` archive. Replaces the space's policy, members and writer set. Publishes nothing; the authority's published records arrive with its `importRepo`. `UnsupportedPolicy` for an unknown policy type.
 
 ### Memberspace members (`com.atproto.memberspace.*`)
 
 These answer 400 `PolicyMismatch` when the space's policy is not a memberspace policy.
 
-#### `com.atproto.memberspace.putMember`
+#### `com.atproto.memberspace.putMembers`
 - **Method**: `POST`; **Authentication**: space owner (`manage=update`).
-- **Request Body**: `{ "space", "did", "read", "write" }`, all required; both flags are replaced. `write: false` also drops the account from the writer set.
+- **Request Body**: `{ "space": "<space-ref>", "members": [{ "did": "<member DID>", "read": true, "write": false }] }`. A batch accepts up to 100 members. Both flags are replaced. `write: false` also drops the account from the writer set.
 
-#### `com.atproto.memberspace.removeMember`
+#### `com.atproto.memberspace.removeMembers`
 - **Method**: `POST`; **Authentication**: space owner (`manage=update`).
-- **Request Body**: `{ "space", "did" }`. Also drops the account from the writer set. Removing the authority itself is 400 `InvalidRequest`.
+- **Request Body**: `{ "space": "<space-ref>", "dids": ["<member DID>"] }`. Supply up to 100 DIDs. Removal also drops the accounts from the writer set. Removing the authority itself is 400 `InvalidRequest`.
 
 #### `com.atproto.memberspace.listMembers`
 - **Method**: `GET`; **Authentication**: the authority's OAuth with `read_self`. A space credential is not sufficient.
@@ -411,12 +411,11 @@ These answer 400 `PolicyMismatch` when the space's policy is not a memberspace p
 
 ### Managedspace (`com.atproto.managedspace.*`)
 
-A managedspace defers every user decision to `managingApp`. On a credential request (read, with the attested `clientId`) and on a write notification (write, without `clientId`) Swan calls the managing app's `com.atproto.managedspace.checkUserAccess` with service auth (`lxm=com.atproto.managedspace.checkUserAccess`, `aud=managingApp`). The endpoint is the named service in the app's DID document, or `#atproto_pds` for a bare DID. Any failure — unresolvable app, transport error, non-200 status, or a body other than `{ "authorized": true }` — denies. No network request is made inside a database transaction and no answer is cached. Without a configured resolver and transport, every non-authority user of a managedspace is refused.
+The space authority consults the configured managing app for read and write policy. A service JWT targets the app and the exact `com.atproto.managedspace.checkAccess` method. A failed access check denies the operation.
 
-#### `com.atproto.managedspace.checkUserAccess` (served)
-- **Method**: `GET`; **Authentication**: service JWT.
-- **Parameters**: `space`, `user`, `access` (`read`|`write`), `clientId` (optional; must be omitted for `access=write`).
-- **Returns**: `{ "authorized": false }`. Swan does not act as a managing app.
+#### `com.atproto.managedspace.checkAccess`
+
+The GET query takes `space` and optional `repo` and `clientId` parameters. The response gives separate Boolean `read` and `write` decisions. Swan's own responder authenticates the service caller and returns `{"read":false,"write":false}`. See the [handler](../Sources/SwanHTTP/SwanSimpleSpaceCheckAccessXRPC.swift).
 
 ---
 
@@ -434,14 +433,14 @@ A managedspace defers every user decision to `managingApp`. On a credential requ
 - **Parameters**: Query parameter `space` (space reference, required). A covering account OAuth `read` grant is required; `read_self` does not permit delegation.
 - **Returns**: JSON object `{ "token": "<delegation-token-jwt>" }`.
 
-#### `com.atproto.space.getSpaceCredential`
+#### `com.atproto.space.authorizeSpaceSync`
 - **Method**: `POST`
 - **Authentication**: The JSON body supplies any required delegation and client attestation; exchange Authorization and HTTP signature headers are unnecessary. Omitting `delegationToken` selects anonymous public-read policy. A private Space remains hidden as 404 `SpaceNotFound` without an authorized delegation.
-- **Request Body**: JSON object `{ "space": "<space-ref>", "credentialKid": "<P-256 did:key>", "delegationToken": "<optional-delegation-jwt>", "clientAttestation": "<optional-attestation-jwt>" }`. `space` and `credentialKid` are required. User-gated policy requires delegation; app-gated policy requires attestation. A supplied delegation is single-use and must bind the exact Space, its issuer and the authority's `#atproto_pds` audience. Ordinary `#atproto` keys sign these JWTs.
-- **Returns**: JSON object `{ "credential": "<space-read-credential>" }`; the JWT binds `credentialKid` as `cnf.kid` and has no `aud`. Swan issues 300-second credentials (the protocol ceiling is 3600 s).
+- **Request Body**: JSON object `{ "space": "<space-ref>", "credentialKey": "<P-256 did:key>", "delegationToken": "<optional-delegation-jwt>", "clientAttestation": "<optional-attestation-jwt>" }`. `space` and `credentialKey` are required. User-gated policy requires delegation; app-gated policy requires attestation. A supplied delegation is single-use and must bind the exact Space, its issuer and the authority's `#atproto_pds` audience. Ordinary `#atproto` keys sign these JWTs. To register a sync callback, include `"notify": {"endpoint":"<callback base URL>","token":"<opaque token>"}`. A new registration must answer the confirmation challenge.
+- **Returns**: JSON object `{ "credential": "<space-read-credential>" }`; the JWT binds `credentialKey` as `cnf.kid` and has no `aud`. Simple-space credentials last 300 seconds. When available the response also includes the current `spaceRev`.
 - **Errors**: 400 `InvalidRequest` for an invalid binding key or body, 400 `InvalidDelegationToken`, 400 `InvalidClientAttestation`, 400 `SpaceDeleted` after authorized lookup, 404 `SpaceNotFound`, or a policy-specific authorization error.
 
-Present the credential with `Authorization: Atproto-Space-Credential <credential>`, an `Atproto-Space-Audience` header, and a P-256 HTTP message signature from the `cnf.kid` key. Both the signature label and its required `tag` are `atproto-space-credential`; the signature covers exactly `("authorization" "atproto-space-audience")`:
+Present the credential with `Authorization: Atproto-Space-Credential <credential>`, an `Atproto-Space-Audience` header, and a P-256 HTTP message signature from the `cnf.kid` key. Choose a signature label and set its `tag` to `atproto-space-credential`. The signature covers exactly `("authorization" "atproto-space-audience")`:
 
 ```
 Authorization: Atproto-Space-Credential <credential>
@@ -450,16 +449,9 @@ Signature-Input: atproto-space-credential=("authorization" "atproto-space-audien
 Signature: atproto-space-credential=:<base64 64-byte r||s>:
 ```
 
-The audience is the repo owner's DID for repo reads (`getRecord`, `listRecords`, `listBlobs`, `getBlob`, `getRepo`, `getLatestCommit`, `listRepoOps`) and the authority's bare DID for space-host operations (`listRepos`, `registerNotify`, `unregisterNotify`, `simplespace.getSpace`). This signature binds the credential and audience, so it may be reused for that pair. `alg` is optional (`ecdsa-p256-sha256`); `keyid` is optional and must equal `cnf.kid`. Errors include 401 `BadSpaceSignature`, 401 `BadSpaceAudience`, and 401 `CredentialRevoked`. A revoked credential must be replaced through a still-authorized session. The retired `Atproto-Space` scheme and credential presentations under `Bearer` or `DPoP` are rejected. Credentials provide repository reads; writes require the owner's account OAuth grant.
+The audience is the repo owner's DID for repo reads (`getRecord`, `listRecords`, `listBlobs`, `getBlob`, `getRepo`, `getLatestCommit`, `listRepoOps`) and the authority's bare DID for space-host operations such as `listWriters`. This signature binds the credential and audience, so it may be reused for that pair. `alg` is optional (`ecdsa-p256-sha256`); `keyid` is optional and must equal `cnf.kid`. Errors include 401 `BadSpaceSignature`, 401 `BadSpaceAudience`, and 401 `CredentialRevoked`. A revoked credential must be replaced through a still-authorized session. The retired `Atproto-Space` scheme and credential presentations under `Bearer` or `DPoP` are rejected. Credentials provide repository reads; writes require the owner's account OAuth grant.
 
-Credential-authenticated `getRecord`, `getLatestCommit`, `listRepoOps` and `getRepo` also require a fresh response-MAC exchange on every request, page and retry. Resolve the repository author's dedicated `#atproto_kem` P-256 key, encapsulate with a new ephemeral key, and send one Structured Field header:
-
-```
-Atproto-Space-Want-Mac: type="atproto-space-repo", ver=1, key_share="did:key:<ephemeral P-256 key>"
-Atproto-Space-Mac: type="atproto-space-repo", ver=1, mac=:<base64 32-byte MAC>:
-```
-
-The second line is the response header. Use `atproto-space-record` for `getRecord`; the other three endpoints use `atproto-space-repo`. Owner OAuth reads may opt in. Validate the response MAC against the requested repository/Space and returned commit, or the exact record URI and CID; also recompute the record CID from canonical bytes. A nonterminal `listRepoOps` page has no commit or response MAC. Missing, duplicated, malformed or wrong-type request headers return 400 `BadSpaceMac`. Responses vary on `Atproto-Space-Want-Mac` and expose `Atproto-Space-Mac` through CORS. A MAC failure permits one refreshed KEM lookup and retry with a new ephemeral key. JSON commits contain stable `{ver, repo, space, rev, data}` fields; per-reader IKM and embedded signatures are retired. OAuth DPoP nonce rules remain independent.
+Credential-authenticated `getRecord`, `getLatestCommit`, `listRepoOps` and `getRepo` require a fresh response message authentication code (MAC). Resolve the author's `#atproto_kem` P-256 key and use a fresh encapsulation for each request. Request a signature with `Accept-Signature`. The `atproto-space-record` tag covers `Atproto-Space-Record` for `getRecord`. The `atproto-space-commit` tag covers `Atproto-Space-Commit` for the three repository reads. Verify the response's `Signature-Input` and `Signature` with the derived HMAC-SHA256 key and check that the returned record or commit matches what you requested. See the [header encoder and verifier](../Sources/SwanOAuth/SpaceMACHeaders.swift).
 
 ---
 
@@ -469,7 +461,7 @@ The second line is the response header. Use `atproto-space-record` for `getRecor
 - **Method**: `GET`
 - **Authentication**: Space Credential or owner Account OAuth, when that capability is enabled.
 - **Parameters**: Query parameters `space` (required), `repo` (required), `collection` (required), `rkey` (required).
-- **Returns**: JSON object `{ "uri": "at://...", "cid": "...", "value": { ... } }`.
+- **Returns**: JSON object `{ "uri": "at:space/...", "cid": "...", "value": { ... } }`.
 
 #### `com.atproto.space.listRecords`
 - **Method**: `GET`
@@ -481,13 +473,13 @@ The second line is the response header. Use `atproto-space-record` for `getRecor
 - **Method**: `POST`
 - **Authentication**: Owner Account OAuth with the matching write grant.
 - **Request Body**: JSON object `{ "space": "<space-ref>", "repo": "did:...", "collection": "nsid", "record": { ... } }`.
-- **Returns**: JSON object `{ "uri": "at://...", "cid": "...", "commit": { ... } }`.
+- **Returns**: JSON object `{ "uri": "at:space/...", "cid": "...", "commit": { ... } }`.
 
 #### `com.atproto.space.putRecord`
 - **Method**: `POST`
 - **Authentication**: Owner Account OAuth with the matching write grant.
 - **Request Body**: JSON object `{ "space": "<space-ref>", "repo": "did:...", "collection": "nsid", "rkey": "...", "record": { ... } }`.
-- **Returns**: JSON object `{ "uri": "at://...", "cid": "...", "commit": { ... } }`.
+- **Returns**: JSON object `{ "uri": "at:space/...", "cid": "...", "commit": { ... } }`.
 
 #### `com.atproto.space.deleteRecord`
 - **Method**: `POST`
@@ -527,52 +519,30 @@ The second line is the response header. Use `atproto-space-record` for `getRecor
 - **Method**: `GET`
 - **Authentication**: Space Credential or owner Account OAuth, when that capability is enabled.
 - **Parameters**: Query parameters `space` (required), `repo` (required), `since` (optional TID), `cursor` (optional `rev/index`, preferred over `since`), `limit` (1–1000; default 100), and `excludeValues` (boolean; default false).
-- **Returns**: JSON object `{ "ops": [ ... ], "commit": { ... }, "cursor": "<rev/index>" }`, with `commit` present only on a terminal page and `cursor` only on a nonterminal page. Operations contain `rev`, `collection`, `rkey`, nullable `cid`/`prev`, and an optional current `value`. An atomic revision can extend a page past its requested limit. Nonterminal pages require eventual authenticated completion before publication.
+- **Returns**: JSON object `{ "ops": [ ... ], "commit": { ... }, "cursor": "<rev/index>" }`, with `commit` on every page. When a page has a `cursor`, pass it to the next request, even if the next page is empty. Operations contain `rev`, `collection`, `rkey`, nullable `cid`/`prev`, and an optional current `value`. An atomic revision can extend a page past its requested limit. Nonterminal pages require eventual authenticated completion before publication.
 - **Recovery**: A retained-history gap returns 409 `full_repo_recovery_required` in Swan; recover with a complete `getRepo` snapshot. The oplog is a transport optimization, not retained history.
 
 #### `com.atproto.space.getRepo`
 - **Method**: `GET`
 - **Authentication**: Space Credential or owner Account OAuth, when that capability is enabled.
 - **Parameters**: Query parameters `space` (required) and `repo` (required). `since` and `excludeValues` are rejected.
-- **Returns**: Complete STAR archive as `application/octet-stream`. The metadata contains the native commit; its response MAC, canonical framing, strictly bytewise-ordered unique record paths, canonical record bytes and complete LtHash commitment must all verify before replacing visible state. The standard receiver bounds are 256 MiB per archive, 100,000 records, 64 KiB metadata and 1 MiB per record. Public `com.atproto.sync.getRepo` continues to use CAR.
+- **Returns**: Complete STAR archive as `application/vnd.dasl.star`. The metadata contains the native commit; its response MAC, canonical framing, strictly bytewise-ordered unique record paths, canonical record bytes and complete LtHash commitment must all verify before replacing visible state. The standard receiver bounds are 256 MiB per archive, 100,000 records, 64 KiB metadata and 1 MiB per record. Public `com.atproto.sync.getRepo` continues to use CAR.
 
-#### `com.atproto.space.listRepos`
-- **Method**: `GET`
-- **Authentication**: Space Credential, signed for the authority's bare DID.
-- **Parameters**: Query parameters `space` (required), `limit` (integer, 1–1000; default 100), `cursor` (optional). The cursor is an exclusive space-revision checkpoint: pass a previous response's `cursor` or a `spaceRev` you have already processed, unchanged. It is a plain string and is not TID-validated. A cursor beginning with `did:` (the form this endpoint returned before October 1, 2026) cannot name a space revision and lists from the start.
-- **Returns**: JSON object `{ "repos": [ { "did": "...", "repoRev": "<tid>", "data": { "$bytes": "..." }, "spaceRev": "<tid>" } ], "cursor": "<tid>" }`. Entries are each writer's latest state in ascending `spaceRev` order, so a repo updated while you paginate can appear again; process entries idempotently. A nonempty page always returns its last `spaceRev` as `cursor`, even when the page is short. Continue until an empty page, which omits `cursor`; keep your previous checkpoint in that case.
-- **Errors**: 404 `SpaceNotFound`.
+#### `com.atproto.space.listWriters`
 
-#### `com.atproto.space.registerNotify`
+Use GET at the space authority with the `space` parameter and a credential signed for the authority's bare DID. Each entry in `repos` carries `repo` and `spaceRev`. A `com.atproto.space.defs#repoWrite` also carries `repoRev` and `data`. A `com.atproto.space.defs#repoRemoved` marks a removed writer. Apply entries idempotently in space revision order. Pass the last `cursor` unchanged until you receive an empty page. The optional `limit` ranges from 1 to 1000 and defaults to 100.
+
+#### `com.atproto.space.notifyRepoUpdate`
+
+After writing a repository, the writer host posts `space`, `repo`, `repoRev` and `data` to the space authority with a service JWT for this method. The authority checks the writer, assigns a space revision and queues an update for registered syncers. The [active profile](../Profiles/permissioned-data-0016-2026-11-12.json) lists the admission and retry differences from the upstream implementation.
+
+#### Syncer callbacks
+
+The syncer's endpoint receives `com.atproto.space.confirmRegistration` with the space, opaque token and challenge. Echo the challenge in a JSON object after checking the registration. A confirmed callback then receives `com.atproto.space.notifySpaceUpdate` with `space`, `token` and a typed `update` covering a repository write, writer removal, deleted space or expired registration. If revisions skip ahead, recover from your last processed revision with `listWriters`. Renew the registration through `authorizeSpaceSync` before the credential expires. See the [callback implementations](../Sources/SwanHTTP/SwanSpaceNotificationDelivery.swift).
+
+#### `com.atproto.space.notifyCredentialsRevoked`
 - **Method**: `POST`
-- **Authentication**: Space Credential signed for the authority, plus `Atproto-Service-Auth` proving the subscriber identity in the default hardened posture. Open interop permits the credential-only upstream form.
-- **Request Body**: JSON object `{ "space": "<space-ref>", "service": "<subscriber DID with optional service fragment>" }`. The destination is resolved from the subscriber identity.
-- **Returns**: JSON object `{ "expiresAt": "<datetime>" }`. Renew before this expiry.
-
-#### `com.atproto.space.unregisterNotify`
-- **Method**: `POST`
-- **Authentication**: Space Credential signed for the authority, plus `Atproto-Service-Auth` proving the subscriber identity in the default hardened posture. Open interop permits the credential-only upstream form.
-- **Request Body**: JSON object `{ "space": "<space-ref>", "service": "<registered service identifier>" }`.
-- **Returns**: 200 OK empty response; withdrawing an absent registration is idempotent.
-
-#### `com.atproto.space.notifyWrite`
-- **Method**: `POST`
-- **Authentication**: Service auth (`Authorization: Bearer <service-jwt>`) from the writer: `iss` = `repo`, `lxm` = `com.atproto.space.notifyWrite`, `aud` = `<authority>#atproto_pds` or the bare authority DID. By default the JWT must also carry a `req` claim binding the body; under `--enable-spaces-open-interop` an unbound upstream token is accepted once (at most 60 s lifetime, single-use `jti`).
-- **Request Body**: JSON object `{ "space": "<space-ref>", "repo": "<did>", "repoRev": "<tid>", "data": { "$bytes": "<sha256 of the LtHash state>" } }`. Only the space host assigns space revisions, so a repo host never sends `spaceRev`.
-- **Behavior**: The writer must be allowed by the space's write policy. A `repoRev` equal to or older than the one already recorded for that repo is ignored (an equal one with a different `data` is refused as equivocation). An accepted update records the writer's state and allocates the next `spaceRev` (a TID, strictly increasing across all writers in the space) in one transaction, and queues a forward to each registered service: `{ space, repo, repoRev, data, spaceRev, prevSpaceRev }`, signed by the authority for the registered service identifier, with `prevSpaceRev` omitted on the space's first update. Forwards are retried with backoff; subscribers that see a `prevSpaceRev` gap recover with `listRepos`.
-- **Returns**: 200 OK empty response.
-- **Errors**: 400 `FutureRev` (`repoRev` more than 5 minutes ahead of the server clock), 404 `SpaceNotFound` (unknown or deleted space, or an authority this server does not host), 401 (authentication, writer not permitted, or equivocation).
-- **Sending**: After each local write to a space, Swan's outbox notifies the space's authority automatically, without registration, and retries until the receiver accepts or permanently refuses (4xx other than retryable 408 and 429). The body carries the repo's latest state. With `--enable-spaces-open-interop`, the destination is the authority's exact `#atproto_pds` HTTPS endpoint and the audience is `<authority>#atproto_pds`. The retired space-host fragment is not a fallback.
-
-#### `com.atproto.space.notifySpaceDeleted`
-- **Method**: `POST`
-- **Authentication**: Authority-signed service JWT with `iss` equal to the Space authority, `aud` naming a configured recipient service/account, and `lxm` equal to this method. A matching body-digest claim is required by default; open interop permits short-lived unbound tokens with durable single-use event identity.
-- **Request Body**: JSON object `{ "space": "<space-ref>" }`.
-- **Returns**: 200 OK empty response.
-
-#### `com.atproto.space.notifyCredentialRevoked`
-- **Method**: `POST`
-- **Authentication**: Service auth (`Authorization: Bearer <service-jwt>`) with `iss` = the space authority, `aud` = the bare DID of an account Swan stores, and `lxm` = `com.atproto.space.notifyCredentialRevoked`. By default the JWT must also carry a `req` claim binding the body; under `--enable-spaces-open-interop` an unbound upstream token is accepted once (at most 60 s lifetime, single-use `jti`).
+- **Authentication**: Service auth (`Authorization: Bearer <service-jwt>`) with `iss` = the space authority, `aud` = the bare DID of an account Swan stores, and `lxm` = `com.atproto.space.notifyCredentialsRevoked`. By default the JWT must also carry a `req` claim binding the body; under `--enable-spaces-open-interop` an unbound upstream token is accepted once (at most 60 s lifetime, single-use `jti`).
 - **Request Body**: JSON object `{ "space": "<space-ref>", "credentials": ["<jti>", ...] }` with 1 to 100 nonempty JWT IDs (not JWTs).
 - **Returns**: 200 OK empty response. Recording is idempotent. Each `(space, jti)` is retained for 3905 s from receipt (the 3600 s lifetime ceiling plus 5 s of `iat` lead and up to 300 s of expiry skew), and a presentation of a matching credential is refused with 401 `CredentialRevoked`.
 
@@ -629,6 +599,10 @@ The account portal backend is mounted under `/account/api/`. Browser clients mus
 - `DELETE /account/api/factors/passkeys` and `DELETE /account/api/factors/passkeys/*`: Deletes an enrolled passkey.
 - `POST /account/api/factors/recovery-codes/rotate`: Rotates emergency backup recovery codes (requires step-up receipt).
 - `POST /account/api/step-up` and `POST /account/api/step-up/password`: Initiates re-authentication step-up for high-risk actions.
+
+### Change the account password
+
+`POST /account/api/password` takes `currentPassword` and `newPassword` in the signed-in portal session. An account with active multi-factor authentication needs a fresh second-factor step-up. After changing the password, Swan revokes the other management sessions. If that step fails, the response tells the user to sign them out under Sessions.
 
 ### App passwords and connected apps
 
