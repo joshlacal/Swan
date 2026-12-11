@@ -48,23 +48,16 @@ Swan is organized around the following subsystems:
    swift run swan verify
    ```
 
-3. Install a local test account:
+3. Create a disposable data directory and an OAuth server key, then start the loopback listener. The AppView proxy is disabled for this local check.
    ```sh
-   echo "test-password-123" > /tmp/swan-test-password.txt
-   chmod 0600 /tmp/swan-test-password.txt
-
-   swift run swan account install-local \
-     --data-directory .swan-data \
-     --did did:plc:example1234567890123456 \
-     --handle user.test \
-     --revision 3jxyz00000000 \
-     --password-file /tmp/swan-test-password.txt
+   swan_demo="$(mktemp -d)"
+   (umask 077 && openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n' > "$swan_demo/oauth-key")
+   swift run swan serve --host 127.0.0.1 --port 3000 \
+     --data-directory "$swan_demo/data" --oauth-server-key-file "$swan_demo/oauth-key" \
+     --disable-appview-proxy
    ```
 
-4. Start the server:
-   ```sh
-   swift run swan serve --data-directory .swan-data --port 3000 --host 127.0.0.1
-   ```
+   In a second terminal, run `curl -fsS http://127.0.0.1:3000/health`. To provision an account with an operator secret and an account key-encryption key, follow the [local account procedure](docs/operational-runbook.md#installing-a-local-account-swan-account-install-local).
 
 ## Documentation
 
@@ -78,8 +71,8 @@ Swan is organized around the following subsystems:
 - [Forum test vehicle](docs/forum-lab.md): Minimal multi-writer forum vehicle, subcommands, and thread merge ordering rules.
 - [Threat boundaries](docs/threat-boundaries.md): Security model, cryptographic accumulators, and PLC resolution caching.
 - [OAuth scope limits](docs/oauth-scope-limits.md): Input budgets, grant limits, and protocol admission rules.
-- [Spaces open interop](docs/notes/2026-10-01-spaces-open-interop.md): The opt-in `--enable-spaces-open-interop` posture and every behaviour it changes.
+- [Spaces open interop](docs/notes/2026-10-01-spaces-open-interop.md): Historical rationale for the October 1 profile. The current behavior is listed in the [November 12 profile](Profiles/permissioned-data-0016-2026-11-12.json).
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+Swan is available under either the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).

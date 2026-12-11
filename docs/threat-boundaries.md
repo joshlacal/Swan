@@ -11,7 +11,7 @@ preventing accidental public exposure and unauthorized cross-space access.
   repository permission. They resolve exclusively through local or pinned
   `#atproto` keys; unknown issuers never cause DID/PLC/DNS/HTTP lookup.
 - A space credential is read-only at the repo host and bound to its client
-  through `cnf.kid`, a P-256 `did:key`. Each use carries an `atproto-space`
+  through `cnf.kid`, a P-256 `did:key`. Each use carries an `atproto-space-credential`
   HTTP message signature over the credential and the request's audience DID
   (the repo owner, or the bare authority DID for space-host operations), so
   a host that receives a credential cannot present it to another audience
@@ -19,25 +19,8 @@ preventing accidental public exposure and unauthorized cross-space access.
   the same credential and audience; the credential's short lifetime and the
   authority's revocations bound that reuse. Writes require a scope covering
   the authenticated account's own `(space, repo)`.
-- The content-binding MAC is a deniable integrity check, never an author
-  signature. `verifyContextSignature` and `verifyContentBinding` remain
-  separate APIs.
-- **The pinned HTTPS source origin is the exact-content integrity authority
-  for permissioned repository content.** An author signature covers only
-  `(space, author, rev, ikm)` — the content commitment is outside
-  `SpaceCommitCodec.contextSigningBytes` — and the IKM ships in the clear in
-  the wire commit block, so anyone who can serve or relay that block can
-  substitute a commitment and recompute the MAC under the author's original
-  signature. This is the pinned upstream proposal-0016 trust model
-  (`bluesky-social/atproto`, `packages/space/src/commit.ts`), accepted as-is;
-  changing it needs an upstream amendment plus a coordinated re-pin. The
-  residual bound is equivocation/high-water detection at
-  `Sources/SwanSQLite/SQLitePermissionedRemoteReplicaRecovery.swift:1541-1548`
-  — a lower wire revision is `.staleRecovery`, and the same wire revision with
-  a different commitment is `.equivocation` — so an origin cannot rewrite
-  content it has already served at a given TID, only choose what it serves
-  first. The recovery freshness witness comes from that same origin and is a
-  freshness check, not corroboration.
+- Each protected read uses a fresh key exchange against the repository author's P-256 `#atproto_kem` key. The response MAC binds the exact record URI and CID or the repository commit through HTTP Message Signatures. Both parties can compute the MAC. It authenticates the response to that reader and provides no third-party proof of authorship. A reader still verifies record CIDs and, for full recovery, recomputes the repository commitment. See the [active profile and wire migration](migrations/2026-11-12-spaces.md).
+- A pinned writer revision gives a reader a local rollback check. Swan’s replica recovery rejects an older revision or the same revision with a different commitment. The source supplies the freshness witness, so an independent observation would be needed to corroborate what it serves on first contact.
 - The PLC space-credential/delegation public-key cache has a 60 s bounded
   staleness (`Sources/SwanOAuth/PLCSpaceCredentialPublicKeyResolver.swift:105-106`,
   default `lifetime: 60`, ceiling 300 s) with active eviction of the cached

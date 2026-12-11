@@ -72,8 +72,8 @@ Account backups and portable exports transfer account content; their restore rul
    ```bash
    swan backup \
      --data-directory /var/lib/swan/data \
-     --did "did:plc:12345678abcdefgh" \
-     --output-directory "/var/backups/swan/did:plc:12345678abcdefgh_$(date +%Y%m%d_%H%M%S)" \
+     --did "did:plc:abcdefghijklmnopqrstuvwx" \
+     --output-directory "/var/backups/swan/did:plc:abcdefghijklmnopqrstuvwx_$(date +%Y%m%d_%H%M%S)" \
      --operator-secret-file /etc/swan/secrets/operator-secret \
      --account-kek-file /etc/swan/secrets/account-kek \
      --backup-key-file /etc/swan/secrets/operator-backup-key \
@@ -98,7 +98,7 @@ Run `swan restore` with backup options:
 ```bash
 swan restore \
   --data-directory /var/lib/swan/data \
-  --input-directory /var/backups/swan/did:plc:12345678abcdefgh_20260822_120000 \
+  --input-directory /var/backups/swan/did:plc:abcdefghijklmnopqrstuvwx_20260822_120000 \
   --operator-secret-file /etc/swan/secrets/operator-secret \
   --backup-key-file /etc/swan/secrets/operator-backup-key \
   --account-kek-file /etc/swan/secrets/account-kek \
@@ -110,7 +110,7 @@ Verify the restored account metadata using `swan account show`:
 ```bash
 swan account show \
   --data-directory /var/lib/swan/data \
-  --did "did:plc:12345678abcdefgh"
+  --did "did:plc:abcdefghijklmnopqrstuvwx"
 ```
 The account status must be `active`.
 
@@ -129,8 +129,8 @@ Run `swan export`:
 ```bash
 swan export \
   --data-directory /var/lib/swan/data \
-  --did "did:plc:12345678abcdefgh" \
-  --output-directory "/var/backups/swan/export_did:plc:12345678abcdefgh_$(date +%Y%m%d_%H%M%S)" \
+  --did "did:plc:abcdefghijklmnopqrstuvwx" \
+  --output-directory "/var/backups/swan/export_did:plc:abcdefghijklmnopqrstuvwx_$(date +%Y%m%d_%H%M%S)" \
   --operator-secret-file /etc/swan/secrets/operator-secret \
   --account-kek-file /etc/swan/secrets/account-kek \
   --account-kek-id "primary"
@@ -153,7 +153,7 @@ Run `swan restore` without backup key options:
 ```bash
 swan restore \
   --data-directory /var/lib/swan/data \
-  --input-directory /var/backups/swan/export_did:plc:12345678abcdefgh_20260822_120000 \
+  --input-directory /var/backups/swan/export_did:plc:abcdefghijklmnopqrstuvwx_20260822_120000 \
   --operator-secret-file /etc/swan/secrets/operator-secret
 ```
 
@@ -290,7 +290,7 @@ Run `swan account rotate-plc`:
 ```bash
 swan account rotate-plc \
   --data-directory /var/lib/swan/data \
-  --did "did:plc:12345678abcdefgh" \
+  --did "did:plc:abcdefghijklmnopqrstuvwx" \
   --plc-origin "https://plc.directory" \
   --operator-secret-file /etc/swan/secrets/operator-secret \
   --account-kek-file /etc/swan/secrets/account-kek \
@@ -300,7 +300,7 @@ swan account rotate-plc \
 #### Verification
 Check the command output. It returns JSON containing the new signing key CID and updated PLC operation CID. Query the PLC directory to confirm the updated genesis:
 ```bash
-curl -sS "https://plc.directory/did:plc:12345678abcdefgh/log" | jq .
+curl -sS "https://plc.directory/did:plc:abcdefghijklmnopqrstuvwx/log" | jq .
 ```
 
 ## Account lifecycle operations
@@ -319,7 +319,7 @@ To install the durable, local half of an account offline (generating key envelop
    ```bash
    swan account install-local \
      --data-directory /var/lib/swan/data \
-     --did "did:plc:12345678abcdefgh" \
+     --did "did:plc:abcdefghijklmnopqrstuvwx" \
      --handle "alice.example.com" \
      --revision "3k2aaaaaaae22" \
      --password-file /tmp/account-password.txt \
@@ -333,7 +333,7 @@ To install the durable, local half of an account offline (generating key envelop
    rm -f /tmp/account-password.txt
    ```
 
-**Verification:** Run `swan account show --data-directory /var/lib/swan/data --did did:plc:12345678abcdefgh`.
+**Verification:** Run `swan account show --data-directory /var/lib/swan/data --did did:plc:abcdefghijklmnopqrstuvwx`.
 
 ### Preparing a PLC identity (`swan account prepare-plc`)
 
@@ -373,7 +373,7 @@ To temporarily suspend an account:
 ```bash
 swan account deactivate \
   --data-directory /var/lib/swan/data \
-  --did "did:plc:12345678abcdefgh" \
+  --did "did:plc:abcdefghijklmnopqrstuvwx" \
   --operator-secret-file /etc/swan/secrets/operator-secret
 ```
 
@@ -381,7 +381,7 @@ To reactivate a deactivated account:
 ```bash
 swan account reactivate \
   --data-directory /var/lib/swan/data \
-  --did "did:plc:12345678abcdefgh" \
+  --did "did:plc:abcdefghijklmnopqrstuvwx" \
   --operator-secret-file /etc/swan/secrets/operator-secret
 ```
 
@@ -392,7 +392,7 @@ To permanently deactivate an account, remove its keys and private data, and reco
 ```bash
 swan account delete \
   --data-directory /var/lib/swan/data \
-  --did "did:plc:12345678abcdefgh" \
+  --did "did:plc:abcdefghijklmnopqrstuvwx" \
   --tombstone-reason "User requested GDPR erasure" \
   --plc-origin "https://plc.directory" \
   --operator-secret-file /etc/swan/secrets/operator-secret \
@@ -400,7 +400,7 @@ swan account delete \
   --account-kek-id "primary"
 ```
 
-**Verification:** Run `swan account show --data-directory /var/lib/swan/data --did did:plc:12345678abcdefgh`. The status must show `deleted` with the declared tombstone.
+**Verification:** Run `swan account show --data-directory /var/lib/swan/data --did did:plc:abcdefghijklmnopqrstuvwx`. The status must show `deleted` with the declared tombstone.
 
 ## Firehose operations and sync announcement
 
@@ -411,7 +411,7 @@ If downstream relays or AppViews miss public repository commits (for example, fo
 ```bash
 swan firehose force-sync \
   --data-directory /var/lib/swan/data \
-  --did "did:plc:12345678abcdefgh"
+  --did "did:plc:abcdefghijklmnopqrstuvwx"
 ```
 
 **Verification:** The command outputs `enqueued forced #sync for <did> (request <uuid>)`.

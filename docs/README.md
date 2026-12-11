@@ -17,6 +17,10 @@ This directory contains technical documentation for Swan, a Swift-native AT Prot
 - [Threat boundaries](threat-boundaries.md): Formal definitions of access control boundaries, cryptographic accumulators (LtHash), author commitments, and PLC key resolution caching.
 - [OAuth scope limits](oauth-scope-limits.md): Input budgets, grant limits, and protocol admission rules compared to upstream TypeScript reference implementations.
 
+## Upgrade a Spaces installation
+
+See the [November 12 migration](migrations/2026-11-12-spaces.md) for STAR snapshots, authenticated reads and sync registration.
+
 ## Research notes
 
 - [Permissioned data repin scope](notes/permissioned-data-repin-scope.md): Engineering analysis examining lexicon differences, scope grammars, and type requirements for re-pinning against upstream permissioned-data branches.

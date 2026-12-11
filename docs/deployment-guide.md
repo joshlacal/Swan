@@ -117,7 +117,7 @@ echo "All secret files generated with permissions 0600 (owner: 10001:10001)."
 
 ## Server configuration reference (`swan serve`)
 
-The primary server daemon is started using `swan serve`. Below is the complete reference of all configuration options and flags.
+The primary server daemon is started using `swan serve`. These tables cover common deployment options. Run `swan serve --help` for the complete flag list for your build.
 
 ### Core listener and storage options
 
@@ -160,7 +160,7 @@ The primary server daemon is started using `swan serve`. Below is the complete r
 | `--public-account-kek-id <id>` | String (`primary`) | Active account KEK identifier for public repository mutations. |
 | `--public-account-key-directory <path>` | String (`<data-directory>/keys`) | Account key-envelope directory for public repository mutations. |
 | `--enable-local-space-interop` | Flag (`false`) | Enables local account-key credential, delegation, and repository-sync interop. |
-| `--enable-spaces-open-interop` | Flag (`false`) | Opt-in upstream atproto-spaces interop: unbound notify service auth, optional `Atproto-Service-Auth` on (un)registerNotify, open DID-document federation, and upstream scope / legacy-session semantics. See [notes/2026-10-01-spaces-open-interop.md](notes/2026-10-01-spaces-open-interop.md). |
+| `--enable-spaces-open-interop` | Flag (`false`) | Opt-in upstream atproto-spaces interop: bounded acceptance of upstream notification service tokens, public DID-document federation and upstream scope and legacy-session semantics. See the [active profile](../Profiles/permissioned-data-0016-2026-11-12.json). |
 | `--space-account-kek-file <path>` | String (File path) | Account KEK file for local space interop. |
 | `--space-account-kek-id <id>` | String (`primary`) | Active account KEK identifier for local space interop. |
 | `--space-account-key-directory <path>` | String (`<data-directory>/keys`) | Key-envelope directory for local space interop. |
@@ -242,7 +242,7 @@ The primary server daemon is started using `swan serve`. Below is the complete r
 | `--notification-account-kek-file <path>` | String (File path) | Account KEK file for signing writer notifications. |
 | `--notification-account-kek-id <id>` | String (`primary`) | Active account KEK identifier for notification signing. |
 | `--notification-account-key-directory <path>` | String (`<data-directory>/keys`) | Key-envelope directory for notification signing. |
-| `--managing-service-audience <aud>` | String | Explicit service-JWT audience for the served `com.atproto.managedspace.checkUserAccess`. |
+| `--managing-service-audience <aud>` | String | Explicit service-JWT audience for the served `com.atproto.managedspace.checkAccess`. |
 
 ## Docker deployment
 

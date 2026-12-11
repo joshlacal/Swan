@@ -137,7 +137,7 @@ Swan integrates multi-factor authentication into account management and OAuth au
 Swan's permissioned-data plane provides structured, multi-party collaboration spaces without publishing sensitive records to the public firehose:
 
 - **LtHash cryptographic accumulator:** Uses additively homomorphic hashing (LtHash16) to maintain an incremental commitment over repository state.
-- **Reader-bound commit signatures:** Commit signatures bind the space author, space identifier, revision, and reader context, preventing unauthorized distribution.
+- **Authenticated reads.** Each protected record or commit response carries a reader-verifiable HTTP message signature using the request’s ephemeral key exchange. See the [Spaces API reference](api-reference.md#permissioned-spaces-plane).
 - **Capability delegations and space credentials:** Space authorities issue short-lived delegation tokens that are exchanged for read-only space credentials.
 - **Durable outbox delivery:** Peer-pinned notification workers ensure at-least-once notification delivery to remote space members across network disruptions and service restarts.
 
