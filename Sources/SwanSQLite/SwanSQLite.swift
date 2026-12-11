@@ -2315,6 +2315,10 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         label: "swan.space-sync-notifications"
     )
 
+    /// Wakes this database's outbox and sync-notification workers when a
+    /// write enqueues work, so delivery does not wait out the idle poll.
+    public nonisolated let outboxWakeSignal = PermissionedOutboxWakeSignal()
+
     /// How long an uploaded blob no commit has claimed stays staged.
     ///
     /// A staged edge is never anonymously reachable, so this bound is about
@@ -5288,6 +5292,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     .integer(createdAt),
                 ]
             )
+            self.outboxWakeSignal.signal()
 
             // Erratum 03 + atproto#5574: when this account IS the space
             // authority, its own write is a space-host update. The writer
@@ -8593,6 +8598,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                 .integer(retryExpiresAt), .text(space.rawValue),
             ]
         )
+        self.outboxWakeSignal.signal()
         _ = try await connection.query(
             "DELETE FROM permissioned_space_sync_registrations WHERE space_uri = ?",
             [.text(space.rawValue)]
@@ -10887,6 +10893,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                         .integer(createdAt), .integer(createdAt),
                 ]
                 )
+                self.outboxWakeSignal.signal()
             }
         }
         return PersistedOutboxEvent(

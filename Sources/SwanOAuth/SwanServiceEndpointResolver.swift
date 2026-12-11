@@ -59,8 +59,46 @@ private final class DIDDocumentFlightWait: @unchecked Sendable {
     }
 }
 
+/// Lifetimes for ``SwanServiceEndpointResolver``'s DID-document cache.
+///
+/// Every proxied XRPC call and every space notification resolves a service
+/// DID. Without a cache each one paid a DNS lookup and a fresh TLS fetch of
+/// the DID document before the real call. The reference PDS caches DID
+/// documents (stale after one hour, dropped after a day); Swan is stricter:
+/// a document is fresh for five minutes and served at most one hour old while
+/// a background refresh runs. Failures are never cached.
+public struct SwanServiceEndpointCachePolicy: Sendable, Equatable {
+    /// Age below which a cached document is used with no refresh.
+    public let freshLifetime: TimeInterval
+    /// Age at or above which a cached document is discarded outright.
+    public let maximumStaleness: TimeInterval
+    public let maximumEntries: Int
+
+    public init(freshLifetime: TimeInterval, maximumStaleness: TimeInterval, maximumEntries: Int) {
+        let fresh = freshLifetime.isFinite ? max(0, freshLifetime) : 0
+        self.freshLifetime = fresh
+        self.maximumStaleness = maximumStaleness.isFinite ? max(fresh, maximumStaleness) : fresh
+        self.maximumEntries = max(1, maximumEntries)
+    }
+
+    public static let standard = SwanServiceEndpointCachePolicy(
+        freshLifetime: 300,
+        maximumStaleness: 3_600,
+        maximumEntries: 1_024
+    )
+
+    /// Every resolution fetches; single-flight coalescing still applies.
+    public static let disabled = SwanServiceEndpointCachePolicy(
+        freshLifetime: 0,
+        maximumStaleness: 0,
+        maximumEntries: 1
+    )
+}
+
 /// Resolves a `did#fragment` service reference to its https endpoint with
-/// single-flight coalescing for concurrent lookups of the same DID.
+/// single-flight coalescing for concurrent lookups of the same DID and a
+/// bounded cache of successfully fetched documents
+/// (``SwanServiceEndpointCachePolicy``).
 ///
 /// Every failure collapses to `.unresolvableService`: the caller turns that
 /// into a 400, and distinguishing "no such DID" from "no such fragment" would
@@ -88,59 +126,104 @@ public struct SwanServiceEndpointResolver: Sendable {
             var waiterCount: Int { waiters.count }
         }
 
-        private let documents: any SwanDIDDocumentFetching
-        private var inFlight: [String: Flight] = [:]
+        private struct CachedDocument: Sendable {
+            let document: Document
+            let fetchedAt: Date
+        }
 
-        init(documents: any SwanDIDDocumentFetching) {
+        private let documents: any SwanDIDDocumentFetching
+        private let cachePolicy: SwanServiceEndpointCachePolicy
+        private let now: @Sendable () -> Date
+        private var inFlight: [String: Flight] = [:]
+        private var cache: [String: CachedDocument] = [:]
+
+        init(
+            documents: any SwanDIDDocumentFetching,
+            cachePolicy: SwanServiceEndpointCachePolicy,
+            now: @Sendable @escaping () -> Date
+        ) {
             self.documents = documents
+            self.cachePolicy = cachePolicy
+            self.now = now
         }
 
         func inFlightWaiterCount(for did: String) -> Int {
             inFlight[did]?.waiterCount ?? 0
         }
 
-        func document(forDID did: String) async throws -> Document {
+        func isRefreshInFlight(for did: String) -> Bool {
+            inFlight[did] != nil
+        }
+
+        /// A cached document still young enough to answer from. A document
+        /// past its fresh lifetime but inside the stale bound is still
+        /// returned, and one background refresh is started so the next caller
+        /// sees the new copy (stale-while-revalidate, as the reference PDS's
+        /// DID cache does).
+        private func cachedDocument(forDID did: String) -> Document? {
+            guard let entry = cache[did] else { return nil }
+            let age = now().timeIntervalSince(entry.fetchedAt)
+            guard age >= 0, age < cachePolicy.maximumStaleness else {
+                cache.removeValue(forKey: did)
+                return nil
+            }
+            if age >= cachePolicy.freshLifetime, inFlight[did] == nil {
+                startFlight(for: did)
+            }
+            return entry.document
+        }
+
+        /// Always fetches (joining an in-flight fetch when there is one). The
+        /// cache is consulted only by callers that can still fall back here
+        /// when the cached copy does not answer their question.
+        private func fetchDocument(forDID did: String) async throws -> Document {
             try Task.checkCancellation()
 
             let wait = DIDDocumentFlightWait()
+            if inFlight[did] == nil {
+                startFlight(for: did)
+            }
+            inFlight[did]?.waiters.append(wait)
+            return try await awaitFlight(wait)
+        }
 
-            if var flight = inFlight[did] {
-                flight.waiters.append(wait)
-                inFlight[did] = flight
-            } else {
-                let identity = UUID()
-                let documents = self.documents
-                let priority = Task.currentPriority
-                let task: Task<Document, Error> = Task.detached(priority: priority) {
-                    let data = try await documents.documentJSON(forDID: did)
-                    guard let document = try? JSONDecoder().decode(Document.self, from: data),
-                          document.service != nil,
-                          document.id == did
-                    else {
-                        throw SwanServiceResolutionFailure.unresolvableService
-                    }
-                    return document
+        private func startFlight(for did: String) {
+            let identity = UUID()
+            let documents = self.documents
+            let priority = Task.currentPriority
+            let task: Task<Document, Error> = Task.detached(priority: priority) {
+                let data = try await documents.documentJSON(forDID: did)
+                guard let document = try? JSONDecoder().decode(Document.self, from: data),
+                      document.service != nil,
+                      document.id == did
+                else {
+                    throw SwanServiceResolutionFailure.unresolvableService
                 }
-
-                let flight = Flight(
-                    identity: identity,
-                    task: task,
-                    waiters: [wait]
-                )
-                inFlight[did] = flight
-
-                Task.detached { [weak self] in
-                    let result = await task.result
-                    await self?.finishFlight(identity: identity, for: did, result: result)
-                }
+                return document
             }
 
-            let document = try await awaitFlight(wait)
-            return document
+            inFlight[did] = Flight(identity: identity, task: task, waiters: [])
+
+            Task.detached { [weak self] in
+                let result = await task.result
+                await self?.finishFlight(identity: identity, for: did, result: result)
+            }
         }
 
         func endpoint(did: String, fragment: String) async throws -> URL {
-            let document = try await self.document(forDID: did)
+            // Only a cached document that actually answers is used. A cached
+            // copy without the fragment falls through to a live fetch, so a
+            // DID document repaired at its source is seen at once — the
+            // cache only ever shortcuts successful resolutions.
+            if let cached = cachedDocument(forDID: did),
+               let url = SwanServiceEndpointResolver.resolveEndpoint(
+                   document: cached,
+                   did: did,
+                   fragment: fragment
+               ) {
+                return url
+            }
+            let document = try await fetchDocument(forDID: did)
             guard let url = SwanServiceEndpointResolver.resolveEndpoint(
                 document: document,
                 did: did,
@@ -164,15 +247,14 @@ public struct SwanServiceEndpointResolver: Sendable {
                 return try await endpoint(did: did, fragment: fragment)
             }
             let did = serviceIdentifier
-            let document = try await self.document(forDID: did)
-            guard let services = document.service,
-                  services.count == 1,
-                  let only = services.first,
-                  let url = URL(string: only.serviceEndpoint),
-                  url.scheme?.lowercased() == "https",
-                  let host = url.host, !host.isEmpty,
-                  url.user == nil, url.password == nil
-            else { throw SwanServiceResolutionFailure.unresolvableService }
+            if let cached = cachedDocument(forDID: did),
+               let url = SwanServiceEndpointResolver.resolveSoleEndpoint(document: cached) {
+                return url
+            }
+            let document = try await fetchDocument(forDID: did)
+            guard let url = SwanServiceEndpointResolver.resolveSoleEndpoint(document: document) else {
+                throw SwanServiceResolutionFailure.unresolvableService
+            }
             return url
         }
 
@@ -207,20 +289,47 @@ public struct SwanServiceEndpointResolver: Sendable {
                 return
             }
             inFlight.removeValue(forKey: did)
+            // Failures are never remembered: a transient outage or a document
+            // being repaired must not become a cached refusal. A failed
+            // background refresh leaves the previous good copy to age out.
+            if case let .success(document) = result, cachePolicy.freshLifetime > 0 {
+                cache[did] = CachedDocument(document: document, fetchedAt: now())
+                evictIfNeeded()
+            }
             for waiter in flight.waiters {
                 waiter.complete(.completed(result))
+            }
+        }
+
+        private func evictIfNeeded() {
+            guard cache.count > cachePolicy.maximumEntries else { return }
+            let moment = now()
+            cache = cache.filter {
+                moment.timeIntervalSince($0.value.fetchedAt) < cachePolicy.maximumStaleness
+            }
+            while cache.count > cachePolicy.maximumEntries,
+                  let oldest = cache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt }) {
+                cache.removeValue(forKey: oldest.key)
             }
         }
     }
 
     private let resolverActor: ResolverActor
 
-    public init(documents: any SwanDIDDocumentFetching) {
-        self.resolverActor = ResolverActor(documents: documents)
+    public init(
+        documents: any SwanDIDDocumentFetching,
+        cachePolicy: SwanServiceEndpointCachePolicy = .standard,
+        now: @Sendable @escaping () -> Date = { Date() }
+    ) {
+        self.resolverActor = ResolverActor(documents: documents, cachePolicy: cachePolicy, now: now)
     }
 
     internal func inFlightWaiterCount(for did: String) async -> Int {
         await resolverActor.inFlightWaiterCount(for: did)
+    }
+
+    internal func isRefreshInFlight(for did: String) async -> Bool {
+        await resolverActor.isRefreshInFlight(for: did)
     }
 
     public func endpoint(did: String, fragment: String) async throws -> URL {
@@ -232,6 +341,18 @@ public struct SwanServiceEndpointResolver: Sendable {
             throw SwanServiceResolutionFailure.unresolvableService
         }
     }
+    fileprivate static func resolveSoleEndpoint(document: Document) -> URL? {
+        guard let services = document.service,
+              services.count == 1,
+              let only = services.first,
+              let url = URL(string: only.serviceEndpoint),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil
+        else { return nil }
+        return url
+    }
+
     fileprivate static func resolveEndpoint(
         document: Document,
         did: String,
