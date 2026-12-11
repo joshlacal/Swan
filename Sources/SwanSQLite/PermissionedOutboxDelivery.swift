@@ -192,12 +192,17 @@ public actor PermissionedSpaceOutboxDeliveryWorker {
 
     /// Bounded-polling service-loop entry point. It exits promptly on task
     /// cancellation; the lease itself provides the crash-recovery boundary.
+    /// An idle worker sleeps until the database signals new work or the idle
+    /// interval elapses, so a fresh enqueue is delivered without waiting out
+    /// the poll; polling remains the fallback for leases that expire.
     public func runUntilCancelled() async {
+        let waiter = database.outboxWakeSignal.makeWaiter()
+        defer { waiter.cancel() }
         while !Task.isCancelled {
             do {
                 let result = try await deliverNext()
                 if case .idle = result {
-                    try await Task.sleep(nanoseconds: nanoseconds(configuration.idlePollInterval))
+                    await waiter.wait(timeout: configuration.idlePollInterval)
                 }
             } catch {
                 // A transient SQLite issue should not terminate the service
@@ -319,15 +324,12 @@ public actor PermissionedSpaceSyncNotificationDeliveryWorker {
     }
 
     public func runUntilCancelled() async {
+        let waiter = database.outboxWakeSignal.makeWaiter()
+        defer { waiter.cancel() }
         while !Task.isCancelled {
             do {
                 if case .idle = try await deliverNext() {
-                    try await Task.sleep(
-                        nanoseconds: UInt64(
-                            (configuration.idlePollInterval * 1_000_000_000)
-                                .rounded(.up)
-                        )
-                    )
+                    await waiter.wait(timeout: configuration.idlePollInterval)
                 }
             } catch {
                 try? await Task.sleep(

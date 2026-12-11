@@ -253,6 +253,7 @@ extension SQLiteAccountDatabase {
                 .text(space.rawValue), .integer(timestamp),
             ]
         )
+        self.outboxWakeSignal.signal()
         let retryExpiresAt = timestamp + 72 * 60 * 60 * 1_000_000
         _ = try await connection.query(
             """
@@ -276,6 +277,7 @@ extension SQLiteAccountDatabase {
                 .text(space.rawValue), .integer(timestamp),
             ]
         )
+        self.outboxWakeSignal.signal()
         _ = try await connection.query(
             """
             UPDATE permissioned_space_sync_registrations

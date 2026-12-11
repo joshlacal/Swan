@@ -698,6 +698,61 @@ final class SwanSQLiteTests: XCTestCase {
         }
     }
 
+    func testIdleOutboxWorkerWakesOnEnqueueInsteadOfWaitingOutThePoll() async throws {
+        let fixture = try Fixture()
+        let database = try await fixture.open()
+        try await withClosedAccountDatabase(database) { database in
+            let transport = RecordingOutboxTransport(database: database)
+            // An hour-long poll: only the wake signal can deliver in time.
+            let worker = PermissionedSpaceOutboxDeliveryWorker(
+                database: database,
+                transport: transport,
+                configuration: try outboxConfiguration(idlePollInterval: 3_600)
+            )
+            let loop = Task { await worker.runUntilCancelled() }
+            defer { loop.cancel() }
+            let clock = ContinuousClock()
+            var deadline = clock.now.advanced(by: .seconds(5))
+            while database.outboxWakeSignal.subscriberCount == 0, clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            // Let the first idle poll finish so the worker is parked.
+            try await Task.sleep(for: .milliseconds(100))
+
+            let committed = try await fixture.commitFirst(on: database)
+            deadline = clock.now.advanced(by: .seconds(5))
+            while await transport.notifications().isEmpty, clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let delivered = await transport.notifications()
+            XCTAssertEqual(delivered.map(\.id), [committed.outbox.id])
+            loop.cancel()
+            await loop.value
+            XCTAssertEqual(database.outboxWakeSignal.subscriberCount, 0)
+        }
+    }
+
+    func testWakeSignalRaisedWhileBusyIsNotLost() async throws {
+        let signal = PermissionedOutboxWakeSignal()
+        let waiter = signal.makeWaiter()
+        defer { waiter.cancel() }
+        signal.signal()
+        let clock = ContinuousClock()
+        let started = clock.now
+        await waiter.wait(timeout: 3_600)
+        XCTAssertLessThan(clock.now - started, .seconds(5))
+    }
+
+    func testWakeWaiterFallsBackToTheIdleTimeout() async throws {
+        let signal = PermissionedOutboxWakeSignal()
+        let waiter = signal.makeWaiter()
+        defer { waiter.cancel() }
+        let clock = ContinuousClock()
+        let started = clock.now
+        await waiter.wait(timeout: 0.05)
+        XCTAssertLessThan(clock.now - started, .seconds(5))
+    }
+
     func testOutboxWorkerFailureIncrementsAttemptsAndUsesBoundedRetryDeadline() async throws {
         let fixture = try Fixture()
         let database = try await fixture.open()
