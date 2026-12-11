@@ -866,3 +866,159 @@ func concurrentResolutionsCoalesceIntoOneFetch() async throws {
 
     #expect(await fetcher.callCount() == 1)
 }
+
+// MARK: - Document cache
+
+private final class ManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = Date(timeIntervalSince1970: 1_000_000)
+
+    func now() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        current = current.addingTimeInterval(seconds)
+        lock.unlock()
+    }
+}
+
+final class SwanServiceEndpointResolverCacheTests: XCTestCase {
+    private let did = "did:web:api.bsky.app"
+    private func document(endpoint: String) -> String {
+        """
+        {"id":"did:web:api.bsky.app","service":[
+          {"id":"#bsky_appview","type":"BskyAppView","serviceEndpoint":"\(endpoint)"}]}
+        """
+    }
+
+    private func makeResolver(
+        _ docs: ControllableDocuments,
+        clock: ManualClock,
+        policy: SwanServiceEndpointCachePolicy = .standard
+    ) -> SwanServiceEndpointResolver {
+        SwanServiceEndpointResolver(documents: docs, cachePolicy: policy, now: { clock.now() })
+    }
+
+    private func waitForRefresh(_ resolver: SwanServiceEndpointResolver) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(3))
+        while await resolver.isRefreshInFlight(for: did), clock.now < deadline {
+            await Task.yield()
+        }
+    }
+
+    func testFreshDocumentIsServedFromCache() async throws {
+        let docs = ControllableDocuments(json: document(endpoint: "https://a.example"))
+        let clock = ManualClock()
+        let resolver = makeResolver(docs, clock: clock)
+
+        for _ in 0 ..< 5 {
+            let url = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+            XCTAssertEqual(url, URL(string: "https://a.example"))
+            clock.advance(by: 30)
+        }
+        let count = await docs.fetchCount
+        XCTAssertEqual(count, 1, "a fresh document must not be refetched")
+    }
+
+    func testStaleDocumentIsServedWhileOneBackgroundRefreshRuns() async throws {
+        let docs = ControllableDocuments(json: document(endpoint: "https://a.example"))
+        let clock = ManualClock()
+        let resolver = makeResolver(docs, clock: clock)
+
+        _ = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        await docs.setJSON(document(endpoint: "https://b.example"))
+        clock.advance(by: SwanServiceEndpointCachePolicy.standard.freshLifetime + 1)
+
+        let stale = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        XCTAssertEqual(stale, URL(string: "https://a.example"), "stale copy answers immediately")
+        await waitForRefresh(resolver)
+        var count = await docs.fetchCount
+        XCTAssertEqual(count, 2, "exactly one background refresh")
+
+        let refreshed = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        XCTAssertEqual(refreshed, URL(string: "https://b.example"))
+        count = await docs.fetchCount
+        XCTAssertEqual(count, 2, "the refreshed copy is fresh again")
+    }
+
+    func testDocumentPastMaximumStalenessIsFetchedInTheForeground() async throws {
+        let docs = ControllableDocuments(json: document(endpoint: "https://a.example"))
+        let clock = ManualClock()
+        let resolver = makeResolver(docs, clock: clock)
+
+        _ = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        await docs.setJSON(document(endpoint: "https://b.example"))
+        clock.advance(by: SwanServiceEndpointCachePolicy.standard.maximumStaleness)
+
+        let url = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        XCTAssertEqual(url, URL(string: "https://b.example"), "an expired copy is never served")
+        let count = await docs.fetchCount
+        XCTAssertEqual(count, 2)
+    }
+
+    func testFailedBackgroundRefreshKeepsServingTheLastGoodCopyUntilItExpires() async throws {
+        let docs = ControllableDocuments(json: document(endpoint: "https://a.example"))
+        let clock = ManualClock()
+        let resolver = makeResolver(docs, clock: clock)
+
+        _ = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        await docs.setJSON("not json")
+        clock.advance(by: SwanServiceEndpointCachePolicy.standard.freshLifetime + 1)
+        let stale = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        XCTAssertEqual(stale, URL(string: "https://a.example"))
+        await waitForRefresh(resolver)
+
+        clock.advance(by: SwanServiceEndpointCachePolicy.standard.maximumStaleness)
+        do {
+            _ = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+            XCTFail("an expired copy must not outlive a broken source")
+        } catch {
+            XCTAssertEqual(error as? SwanServiceResolutionFailure, .unresolvableService)
+        }
+    }
+
+    func testCachedDocumentWithoutTheFragmentFallsThroughToALiveFetch() async throws {
+        let docs = ControllableDocuments(json: document(endpoint: "https://a.example"))
+        let clock = ManualClock()
+        let resolver = makeResolver(docs, clock: clock)
+
+        _ = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        await docs.setJSON("""
+        {"id":"did:web:api.bsky.app","service":[
+          {"id":"#bsky_appview","type":"BskyAppView","serviceEndpoint":"https://a.example"},
+          {"id":"#bsky_chat","type":"BskyChatService","serviceEndpoint":"https://chat.example"}]}
+        """)
+        let chat = try await resolver.endpoint(did: did, fragment: "bsky_chat")
+        XCTAssertEqual(chat, URL(string: "https://chat.example"))
+        let count = await docs.fetchCount
+        XCTAssertEqual(count, 2)
+    }
+
+    func testFragmentlessIdentifierUsesTheCache() async throws {
+        let docs = ControllableDocuments(json: document(endpoint: "https://a.example"))
+        let clock = ManualClock()
+        let resolver = makeResolver(docs, clock: clock)
+
+        _ = try await resolver.endpoint(serviceIdentifier: did)
+        let url = try await resolver.endpoint(serviceIdentifier: did)
+        XCTAssertEqual(url, URL(string: "https://a.example"))
+        let count = await docs.fetchCount
+        XCTAssertEqual(count, 1)
+    }
+
+    func testDisabledPolicyFetchesEveryTime() async throws {
+        let docs = ControllableDocuments(json: document(endpoint: "https://a.example"))
+        let clock = ManualClock()
+        let resolver = makeResolver(docs, clock: clock, policy: .disabled)
+
+        _ = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        _ = try await resolver.endpoint(did: did, fragment: "bsky_appview")
+        let count = await docs.fetchCount
+        XCTAssertEqual(count, 2)
+    }
+}

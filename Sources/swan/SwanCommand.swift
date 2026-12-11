@@ -4284,6 +4284,9 @@ extension SwanCommand {
                         let fetcher = try SwanPeerPinnedDIDDocumentFetcher(
                             documents: OAuthRemoteDocumentFetcher(
                                 policy: policy,
+                                resolver: try CachingOAuthHostnameResolver(
+                                    upstream: SystemOAuthHostnameResolver()
+                                ),
                                 transport: try NIOPeerPinnedOAuthDocumentTransport(
                                     maximumTransportTimeout: policy.timeout
                                 )
@@ -4939,8 +4942,16 @@ extension SwanCommand {
                         // control stopping a hostile `serviceEndpoint` or
                         // `did:web` host from reaching an internal address.
                         let fetchPolicy = try OAuthRemoteFetchPolicy()
+                        // One coalescing, short-TTL hostname cache shared by
+                        // the DID-document fetches and the proxied calls, so
+                        // neither pays an uncached blocking lookup per request.
+                        // Every literal is still policy-checked on each use.
+                        let proxyHostnameResolver = try CachingOAuthHostnameResolver(
+                            upstream: SystemOAuthHostnameResolver()
+                        )
                         let documents = OAuthRemoteDocumentFetcher(
                             policy: fetchPolicy,
+                            resolver: proxyHostnameResolver,
                             transport: try NIOPeerPinnedOAuthDocumentTransport(
                                 maximumTransportTimeout: fetchPolicy.timeout
                             )
@@ -4961,9 +4972,7 @@ extension SwanCommand {
                                 // single lookup keeps the four-permit blocking
                                 // DNS bound — which fails closed as a 502 —
                                 // out of the normal request path.
-                                resolver: try CachingOAuthHostnameResolver(
-                                    upstream: SystemOAuthHostnameResolver()
-                                ),
+                                resolver: proxyHostnameResolver,
                                 transport: try SwanNIOPeerPinnedProxyTransport(
                                     maximumTransportTimeout: limits.timeout,
                                     // Stated explicitly: the proxy owns its
@@ -5256,8 +5265,16 @@ extension SwanCommand {
                         // the mounted secret-derived P-256 key; the document
                         // fetcher is the peer-pinned OAuth transport.
                         let fetchPolicy = try OAuthRemoteFetchPolicy()
+                        // One coalescing, short-TTL hostname cache shared by
+                        // the DID-document fetches and the proxied calls, so
+                        // neither pays an uncached blocking lookup per request.
+                        // Every literal is still policy-checked on each use.
+                        let proxyHostnameResolver = try CachingOAuthHostnameResolver(
+                            upstream: SystemOAuthHostnameResolver()
+                        )
                         let documents = OAuthRemoteDocumentFetcher(
                             policy: fetchPolicy,
+                            resolver: proxyHostnameResolver,
                             transport: try NIOPeerPinnedOAuthDocumentTransport(
                                 maximumTransportTimeout: fetchPolicy.timeout
                             )
