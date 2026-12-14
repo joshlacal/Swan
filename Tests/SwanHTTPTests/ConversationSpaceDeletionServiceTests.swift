@@ -9,7 +9,7 @@ import XCTest
 final class ConversationSpaceDeletionServiceTests: XCTestCase, @unchecked Sendable {
     func testRestartRetriesPendingRemoteDeletionAndFinishesOnlyAfterSuccess() async throws {
         let space = try SpaceURI(authority: "did:plc:abcdefghijklmnopqrstuvwx",
-            spaceType: "blue.catbird.labyrinth.conversation", skey: UUID().uuidString.lowercased())
+            spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
         let intent = try ConversationSpaceDeletion(space: space, eventID: UUID().uuidString.lowercased())
         let store = PendingDeletionStore(intent: intent)
         let remote = FailingThenSuccessfulDeletion()

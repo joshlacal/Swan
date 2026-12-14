@@ -277,7 +277,7 @@ private struct ConversationAuthorityFixture {
     let now = Date()
     let space: SpaceURI
     init() throws {
-        space = try SpaceURI(authority: owner, spaceType: "blue.catbird.labyrinth.conversation", skey: UUID().uuidString.lowercased())
+        space = try SpaceURI(authority: owner, spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
     }
     var ownerAuthorization: AuthorizationContext { .accountOAuthForTesting(subject: owner, scopes: ["atproto"]) }
     var credential: AuthorizationContext { credential(for: space) }

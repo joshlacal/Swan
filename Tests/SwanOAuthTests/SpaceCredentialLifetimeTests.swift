@@ -51,7 +51,7 @@ final class SpaceCredentialLifetimeTests: XCTestCase {
     func testSpaceTypeLifetimeAppliesOnlyToThatSpaceType() async throws {
         let conversation = try SpaceURI(
             authority: Self.authority,
-            spaceType: "blue.catbird.labyrinth.conversation",
+            spaceType: "blue.catbird.partridge.conversation",
             skey: UUID().uuidString.lowercased()
         )
         let bookmarks = try SpaceURI(authority: Self.authority, spaceType: "app.bsky.bookmarks", skey: "saved")
@@ -59,7 +59,7 @@ final class SpaceCredentialLifetimeTests: XCTestCase {
         let issuer = DurableSpaceCredentialAuthority(
             policyDirectory: PermitAllCredentialDirectory(),
             signingKeys: FixedSigningKey(authority: Self.authority, key: key),
-            configuration: try .init(spaceTypeLifetimes: ["blue.catbird.labyrinth.conversation": 60])
+            configuration: try .init(spaceTypeLifetimes: ["blue.catbird.partridge.conversation": 60])
         )
         let now = Date(timeIntervalSince1970: 1_750_000_000)
         for (space, expected) in [(conversation, Int64(60)), (bookmarks, Int64(300))] {

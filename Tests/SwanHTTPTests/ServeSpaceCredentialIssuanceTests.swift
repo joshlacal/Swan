@@ -13,7 +13,7 @@ final class ServeSpaceCredentialIssuanceTests: XCTestCase {
     func testConversationPolicyShortensOnlyConversationCredentials() throws {
         let conversation = try SpaceURI(
             authority: Self.authority,
-            spaceType: "blue.catbird.labyrinth.conversation",
+            spaceType: "blue.catbird.partridge.conversation",
             skey: UUID().uuidString.lowercased()
         )
         let bookmarks = try SpaceURI(authority: Self.authority, spaceType: "app.bsky.bookmarks", skey: "saved")
