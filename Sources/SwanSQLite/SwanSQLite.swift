@@ -8842,7 +8842,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         try requireAuthorityAccount(space: space)
         return try await withConnectionGate {
             try await transaction {
-                if space.spaceType == "blue.catbird.labyrinth.conversation" {
+                if space.spaceType == "blue.catbird.partridge.conversation" {
                     try await requireNotificationAuthorityActive(
                         space,
                         connection: connection
@@ -9049,7 +9049,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
 
 
     private func requireNotificationAuthorityActive(_ space: SpaceURI, connection: SQLiteConnection) async throws {
-        if space.spaceType == "blue.catbird.labyrinth.conversation" {
+        if space.spaceType == "blue.catbird.partridge.conversation" {
             try validateConversationAuthority(space)
             let rows = try await connection.query("SELECT state FROM conversation_space_authorities WHERE space_uri = ?", [.text(space.rawValue)])
             guard let row = rows.first else { throw AuthorizedSimpleSpaceLifecycleError.notFound }
@@ -9121,7 +9121,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         }
         try await withConnectionGate {
             try await transaction {
-                if notification.space.spaceType == "blue.catbird.labyrinth.conversation" {
+                if notification.space.spaceType == "blue.catbird.partridge.conversation" {
                     guard liveConversationMembershipConfirmed else {
                         throw SwanError.unauthorized("live conversation membership check is required")
                     }

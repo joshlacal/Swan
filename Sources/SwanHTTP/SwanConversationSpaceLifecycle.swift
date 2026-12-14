@@ -71,7 +71,7 @@ public struct SwanConversationSpaceLifecycle: AuthorizedSimpleSpaceLifecycleDire
         try await lifecycle.registerKnownConversationSpace(space: notification.space, now: Date())
         try await lifecycle.receiveMembershipVerifiedConversationSpaceWriteNotification(notification, now: Date())
     }
-    private func isConversation(_ space: SpaceURI) -> Bool { space.spaceType == "blue.catbird.labyrinth.conversation" }
+    private func isConversation(_ space: SpaceURI) -> Bool { space.spaceType == "blue.catbird.partridge.conversation" }
     private func requireLocalPolicy(_ space: SpaceURI) throws {
         guard !isConversation(space) else { throw SwanError.unauthorized("conversation membership is owned by its delivery service") }
     }

@@ -16,7 +16,7 @@ final class ConversationSpaceCredentialPolicyTests: XCTestCase, @unchecked Senda
         let checker = Membership()
         let directory = ConversationSpaceCredentialDirectory(local: store, accounts: store,
             authority: authority, membership: checker, lifecycle: store)
-        let space = try SpaceURI(authority: authority, spaceType: "blue.catbird.labyrinth.conversation", skey: UUID().uuidString.lowercased())
+        let space = try SpaceURI(authority: authority, spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
         do {
             try await directory.authorizeSimpleSpaceCredentialRead(space: space, user: nil, clientID: nil, authorization: .public)
             XCTFail("anonymous conversation credentials must fail")
@@ -43,7 +43,7 @@ final class ConversationSpaceCredentialPolicyTests: XCTestCase, @unchecked Senda
     func testDeletionDuringSigningKeyReadCannotMintAnotherCredential() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("SwanConversationSigningFence-" + UUID().uuidString)
         let database = try await SQLiteAccountDatabase(dataDirectory: root, did: authority)
-        let space = try SpaceURI(authority: authority, spaceType: "blue.catbird.labyrinth.conversation", skey: UUID().uuidString.lowercased())
+        let space = try SpaceURI(authority: authority, spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
         let accounts = PolicyStore()
         let checker = Membership()
         let policy = ConversationSpaceCredentialDirectory(local: accounts, accounts: accounts,
@@ -75,7 +75,7 @@ final class ConversationSpaceCredentialPolicyTests: XCTestCase, @unchecked Senda
         defer { try? FileManager.default.removeItem(at: root) }
         let database = try await SQLiteAccountDatabase(dataDirectory: root, did: authority)
         do {
-            let space = try SpaceURI(authority: authority, spaceType: "blue.catbird.labyrinth.conversation", skey: UUID().uuidString.lowercased())
+            let space = try SpaceURI(authority: authority, spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
             let accounts = PolicyStore()
             let checker = Membership()
             let directory = ConversationSpaceCredentialDirectory(local: accounts, accounts: accounts,
@@ -111,8 +111,8 @@ final class ConversationSpaceCredentialPolicyTests: XCTestCase, @unchecked Senda
         defer { try? FileManager.default.removeItem(at: root) }
         let database = try await SQLiteAccountDatabase(dataDirectory: root, did: authority)
         do {
-            let registered = try SpaceURI(authority: authority, spaceType: "blue.catbird.labyrinth.conversation", skey: UUID().uuidString.lowercased())
-            let unknown = try SpaceURI(authority: authority, spaceType: "blue.catbird.labyrinth.conversation", skey: UUID().uuidString.lowercased())
+            let registered = try SpaceURI(authority: authority, spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
+            let unknown = try SpaceURI(authority: authority, spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
             let accounts = PolicyStore()
             let checker = Membership()
             let directory = ConversationSpaceCredentialDirectory(local: accounts, accounts: accounts,

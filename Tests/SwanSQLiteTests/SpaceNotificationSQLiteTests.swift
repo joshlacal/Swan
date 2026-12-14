@@ -1237,7 +1237,7 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
         )
         let mailbox = try SpaceURI(
             authority: fixture.authority,
-            spaceType: "blue.catbird.labyrinth.mailbox",
+            spaceType: "blue.catbird.partridge.mailbox",
             skey: "self"
         )
         _ = try await database.createSimpleSpace(

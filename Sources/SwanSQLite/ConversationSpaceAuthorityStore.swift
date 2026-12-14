@@ -127,7 +127,7 @@ extension SQLiteAccountDatabase: ConversationSpaceAuthorityLifecycle {
     }
 
     func validateConversationAuthority(_ space: SpaceURI) throws {
-        guard space.authority == accountDID, space.spaceType == "blue.catbird.labyrinth.conversation",
+        guard space.authority == accountDID, space.spaceType == "blue.catbird.partridge.conversation",
               let generation = UUID(uuidString: space.skey), generation.uuidString.lowercased() == space.skey else {
             throw SwanError.unauthorized("invalid conversation authority generation")
         }

@@ -16,7 +16,7 @@ final class SwanDisposableConversationDeletionTests: XCTestCase, @unchecked Send
         let root = URL(fileURLWithPath: rootPath, isDirectory: true)
         let issuer = URL(string: "https://localhost")!
         let redirect = URL(string: "http://127.0.0.1:16589/callback")!
-        let scopes: Set<String> = ["atproto", "space:blue.catbird.labyrinth.conversation?authority=*&skey=*&manage=delete"]
+        let scopes: Set<String> = ["atproto", "space:blue.catbird.partridge.conversation?authority=*&skey=*&manage=delete"]
         var clientID = URLComponents(string: "http://localhost")!
         clientID.queryItems = [URLQueryItem(name: "redirect_uri", value: redirect.absoluteString),
                               URLQueryItem(name: "scope", value: scopes.sorted().joined(separator: " "))]

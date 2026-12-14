@@ -116,7 +116,7 @@ final class SpaceNotificationHTTPTests: XCTestCase, @unchecked Sendable {
         let fixture = try await LocalAuthorityOutboxFixture.make(account: writer)
         do {
             let mailbox = try SpaceURI(
-                authority: writer, spaceType: "blue.catbird.labyrinth.mailbox", skey: "self"
+                authority: writer, spaceType: "blue.catbird.partridge.mailbox", skey: "self"
             )
             try await fixture.createPersonalSpace(mailbox)
             let row = try await fixture.commit(to: mailbox)
@@ -179,7 +179,7 @@ final class SpaceNotificationHTTPTests: XCTestCase, @unchecked Sendable {
             // The account's own sequenced space, but the account is no longer
             // active on this host: behave as before.
             let mailbox = try SpaceURI(
-                authority: writer, spaceType: "blue.catbird.labyrinth.mailbox", skey: "self"
+                authority: writer, spaceType: "blue.catbird.partridge.mailbox", skey: "self"
             )
             try await fixture.createPersonalSpace(mailbox)
             _ = try await fixture.control.transitionStatus(

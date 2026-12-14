@@ -16,8 +16,8 @@ public protocol ConversationSpaceDeleting: Sendable {
 /// committed conversation generation and membership. No affirmative result
 /// is cached: every credential issuance observes that service again.
 public struct RemoteConversationSpaceMembershipChecker: ConversationSpaceMembershipChecking, ConversationSpaceDeleting {
-    public static let method = "blue.catbird.labyrinth.getSpaceMembership"
-    public static let deletionMethod = "blue.catbird.labyrinth.deleteSpaceGeneration"
+    public static let method = "blue.catbird.partridge.getSpaceMembership"
+    public static let deletionMethod = "blue.catbird.partridge.deleteSpaceGeneration"
     private let origin: URL
     private let audience: String
     private let signer: any SpaceServiceAuthenticationIssuer
@@ -94,7 +94,7 @@ public struct RemoteConversationSpaceMembershipChecker: ConversationSpaceMembers
         space: SpaceURI, method: String, query: [URLQueryItem]? = nil,
         body: Data? = nil, now: Date
     ) async throws -> OAuthRemoteHTTPResponse {
-        guard space.spaceType == "blue.catbird.labyrinth.conversation", UUID(uuidString: space.skey) != nil else {
+        guard space.spaceType == "blue.catbird.partridge.conversation", UUID(uuidString: space.skey) != nil else {
             throw SwanError.unauthorized("conversation storage generation is invalid")
         }
         var components = URLComponents(url: origin, resolvingAgainstBaseURL: false)!
@@ -165,7 +165,7 @@ public struct ConversationSpaceCredentialDirectory: AuthorizedSimpleSpaceCredent
 
     public func authorizeSimpleSpaceCredentialRead(space: SpaceURI, user: String?, clientID: String?,
                                                    authorization: AuthorizationContext) async throws {
-        guard space.spaceType == "blue.catbird.labyrinth.conversation" else {
+        guard space.spaceType == "blue.catbird.partridge.conversation" else {
             return try await local.authorizeSimpleSpaceCredentialRead(space: space, user: user,
                 clientID: clientID, authorization: authorization)
         }

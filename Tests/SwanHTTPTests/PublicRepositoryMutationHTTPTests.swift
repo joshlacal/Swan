@@ -1937,7 +1937,7 @@ final class PublicRepositoryMutationHTTPTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(declRes.status, .ok)
 
             let putMailboxBody = #"""
-            {"repo":"\#(Self.did)","collection":"blue.catbird.labyrinth.mailboxKeys","rkey":"self","record":{"$type":"blue.catbird.labyrinth.mailboxKeys","current":{"$type":"blue.catbird.labyrinth.defs#epochPublic","epochNumber":0,"attestation":{"$type":"blue.catbird.labyrinth.defs#transportAttestation","transportPubkey":{"$bytes":"\#(keyBase64)"},"sig":{"$bytes":"\#(sigBase64)"}}},"backend":"space","updatedAt":"2026-11-18T22:55:00.000Z"}}
+            {"repo":"\#(Self.did)","collection":"blue.catbird.partridge.mailboxKeys","rkey":"self","record":{"$type":"blue.catbird.partridge.mailboxKeys","current":{"$type":"blue.catbird.partridge.defs#epochPublic","epochNumber":0,"attestation":{"$type":"blue.catbird.partridge.defs#transportAttestation","transportPubkey":{"$bytes":"\#(keyBase64)"},"sig":{"$bytes":"\#(sigBase64)"}}},"backend":"space","updatedAt":"2026-11-18T22:55:00.000Z"}}
             """#
             let mailboxRes = try await client.execute(
                 uri: putPath,
@@ -1955,7 +1955,7 @@ final class PublicRepositoryMutationHTTPTests: XCTestCase, @unchecked Sendable {
         for (collection, rkey) in [
             ("blue.catbird.chat.device", "3m7dev01"),
             ("blue.catbird.chat.declaration", "self"),
-            ("blue.catbird.labyrinth.mailboxKeys", "self"),
+            ("blue.catbird.partridge.mailboxKeys", "self"),
         ] {
             let path = try PublicRepositoryPath(collection: collection, recordKey: rkey)
             let maybeCID = try await fixture.database.publicRepositoryRecordCID(for: path)

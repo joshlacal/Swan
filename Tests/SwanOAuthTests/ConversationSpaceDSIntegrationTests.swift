@@ -40,7 +40,7 @@ final class ConversationSpaceDSIntegrationTests: XCTestCase, @unchecked Sendable
             } catch {}
         }
         let unknown = try SpaceURI(authority: fixture.authorityDID,
-            spaceType: "blue.catbird.labyrinth.conversation", skey: UUID().uuidString.lowercased())
+            spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
         do {
             try await checker.requireMembership(space: unknown, user: fixture.userDID, now: Date())
             XCTFail("an unknown immutable generation must be denied")

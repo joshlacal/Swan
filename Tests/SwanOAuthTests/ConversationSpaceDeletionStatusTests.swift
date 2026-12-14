@@ -19,7 +19,7 @@ final class ConversationSpaceDeletionStatusTests: XCTestCase, @unchecked Sendabl
     func testTransientDeletionStatusesStayRetryableAndDenialsStayDenied() async throws {
         let space = try SpaceURI(
             authority: authority,
-            spaceType: "blue.catbird.labyrinth.conversation",
+            spaceType: "blue.catbird.partridge.conversation",
             skey: UUID().uuidString.lowercased()
         )
         let deleted = try JSONSerialization.data(withJSONObject: [

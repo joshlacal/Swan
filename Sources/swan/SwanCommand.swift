@@ -2609,7 +2609,7 @@ extension SwanCommand {
             conversationPolicyEnabled: Bool
         ) throws -> DurableSpaceCredentialAuthority.Configuration {
             try .init(spaceTypeLifetimes: conversationPolicyEnabled
-                ? ["blue.catbird.labyrinth.conversation": 60] : [:])
+                ? ["blue.catbird.partridge.conversation": 60] : [:])
         }
 
         /// Whether a resolved `--public-url` names an origin the public

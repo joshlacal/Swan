@@ -8,7 +8,7 @@ public struct ConversationSpaceDeletion: Sendable, Equatable {
     public let space: SpaceURI
     public let eventID: String
     public init(space: SpaceURI, eventID: String) throws {
-        guard space.spaceType == "blue.catbird.labyrinth.conversation",
+        guard space.spaceType == "blue.catbird.partridge.conversation",
               let generation = UUID(uuidString: space.skey), generation.uuidString.lowercased() == space.skey,
               let event = UUID(uuidString: eventID), event.uuidString.lowercased() == eventID else {
             throw SwanError.malformed("invalid conversation deletion identity")
