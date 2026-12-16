@@ -1,147 +1,99 @@
 # Swan agent guidelines
 
-Swan is a Swift-native AT Protocol permissioned-data server and interoperability laboratory implementing space records, repository storage, OAuth authorization, public firehose relaying, and account management.
+Swan is a Swift-native AT Protocol Personal Data Server (PDS), AT Protocol Spaces (`#atproto_spaces`) host, and interoperability laboratory implementing repository storage, permissioned Space records (`permissioned-data-0016-2026-11-12` and `blue.catbird.partridge.*`), OAuth 2.1 + DPoP authorization, invite-gated inbound PDS migration, public firehose relaying, and account management.
 
-## Version control safety
+## Version control & confidentiality safety
 
 The Jujutsu (`jj`) tool owns every colocated working copy in this repository. Git is for read-only inspection only:
 - A detached Git `HEAD` is expected. Never attempt to attach it to a branch.
 - Never run mutating Git commands (`git commit`, `git checkout`, `git stash`, `git reset`, `git merge`, `git pull`, `git push`).
-- Leave all modified files directly in the working copy for `jj` tracking.
+- Leave all modified files directly in the working copy for `jj` tracking, and follow commits with `jj new`.
+- **Confidentiality gate (`D10_CONFIDENTIALITY`):** Never write internal review-tracker IDs in documentation, code comments, or test names; use public identifiers (`CB-44`–`CB-48`, `I1`–`I16`, `D-1`–`D-10`, `O1`–`O13`).
 
 ## Target architecture and module layout
 
-Swan is organized into distinct Swift Package Manager targets defined in `Package.swift`, plus a Svelte frontend in `web/`:
+Swan is organized into 15 Swift Package Manager targets defined in `Package.swift` (using sibling `../Petrel` automatically when present unless `SWAN_LOCAL_INTEGRATION=0`, else pinned `Petrel @ d3d352a9`), plus a SvelteKit frontend in `web/`:
 
 | Target | Location | Purpose and ownership |
 |---|---|---|
-| `CATHandleDNS` | `Sources/CATHandleDNS` | C library providing DNS resolution via `resolv` for AT Protocol handle verification. |
-| `CBLAKE3` | `Sources/CBLAKE3` | C implementation of the BLAKE3 cryptographic hash function. |
-| `SwanCore` | `Sources/SwanCore` | Base models, identifiers (`DID`, `TID`, `NSID`, `ATProtocolDate`), core error types, and logging primitives. |
-| `SwanSpacesWire` | `Sources/SwanSpacesWire` | Space wire models and permissioned data method registry. |
-| `SwanPublicWire` | `Sources/SwanPublicWire` | Public AT Protocol lexicon wire models and request/response structures. |
-| `SwanSpaces` | `Sources/SwanSpaces` | Space semantics, authorization, space commit codec, content-binding MAC verification, space membership, and policies. |
-| `SwanStorage` | `Sources/SwanStorage` | Core storage abstractions, storage traits, and repository persistence interfaces. |
-| `SwanSQLite` | `Sources/SwanSQLite` | SQLite backend implementation managing the three distinct storage planes with strict permission checking and WAL mode. |
-| `SwanAccounts` | `Sources/SwanAccounts` | Account lifecycle, identity resolution (DID/PLC/handle DNS), credentials, MFA factors, passkeys (WebAuthn), and password hashing (libsodium Argon2id / secp256k1). |
-| `SwanOAuth` | `Sources/SwanOAuth` | OAuth 2.0 authorization server and client flows, DPoP verification, token minting, and PLC space-credential public-key caching. |
-| `SwanAccountExport` | `Sources/SwanAccountExport` | Export and backup serialization for account data, packing records and repositories into CAR archives. |
-| `SwanHTTP` | `Sources/SwanHTTP` | Hummingbird 2 HTTP and WebSocket server, XRPC proxy routing, and REST endpoints for the account portal (`/account/api/**`). |
-| `SwanInterop` | `Sources/SwanInterop` | Interoperability test harnesses, reference PDS client bindings, and protocol conformance verification. |
-| `swan` | `Sources/swan` | Command-line executable (`ArgumentParser`) declaring 8 subcommands (`serve`, `account`, `export`, `backup`, `restore`, `verify`, `lab`, `firehose`). |
-| Account portal | `web/` | Svelte 5 / SvelteKit 2 / Vite 7 single-page application for account management, running under strict CSP. |
+| `CLibsodium` | `Sources/CLibsodium` | System library module map binding `libsodium` (`pkg-config`) for Argon2id password hashing. |
+| `CATHandleDNS` | `Sources/CATHandleDNS` | C library providing DNS TXT resolution via `resolv` for AT Protocol handle verification. |
+| `CBLAKE3` | `Sources/CBLAKE3` | Portable C implementation of the BLAKE3 cryptographic hash function (used by LtHash16). |
+| `SwanCore` | `Sources/SwanCore` | Base models, identifiers (`DID`, `TID`, `NSID`, `ATProtocolDate`), OAuth scope syntax/permission-set resolvers (`OAuthScopes/`), public-address SSRF policy, and logging primitives. |
+| `SwanSpacesWire` | `Sources/SwanSpacesWire` | Generated Space wire descriptors and permissioned-data method registry (`Scripts/generate-space-descriptors.py`). |
+| `SwanPublicWire` | `Sources/SwanPublicWire` | Public AT Protocol lexicon wire models and request/response structures (`Generated/`). |
+| `SwanSpaces` | `Sources/SwanSpaces` | Space semantics (`at:space/` URIs, including `blue.catbird.partridge.*` `#18`), authorization, STAR v0.2 commit codec, LtHash16 accumulator, HPKE `Export` RFC 9421 response-MAC verification, and Space policies. |
+| `SwanStorage` | `Sources/SwanStorage` | Core storage abstractions, repository traits, and credential/replay persistence contracts. |
+| `SwanSQLite` | `Sources/SwanSQLite` | SQLiteNIO backend managing the three isolated storage planes (`control.sqlite`, `<did>.sqlite`, `firehose.sqlite`) with WAL mode and `0700`/`0600` confinement. |
+| `SwanDurableStore` | `Sources/SwanDurableStore` | Durable WAL shipping (`WALShipper.swift`) and vault client primitives (`VaultClient.swift`). |
+| `SwanAccounts` | `Sources/SwanAccounts` | Account lifecycle, DID/PLC/handle verification, invite-gated inbound PDS migration service-auth & PLC history adoption (`InboundMigrationServiceAuthVerifier.swift`, `#13`), `#atproto_kem` key provisioning, MFA (TOTP + WebAuthn), and Argon2id credentials. |
+| `SwanOAuth` | `Sources/SwanOAuth` | OAuth 2.1 authorization server (PAR, PKCE, `private_key_jwt`), DPoP verification, expanded grant budget enforcement (`#11`), and bounded-TTL PLC/service DID public-key caching (`#17`). |
+| `SwanAccountExport` | `Sources/SwanAccountExport` | Portable CAR/blob account export, operator backup, and disaster-recovery restore. |
+| `SwanHTTP` | `Sources/SwanHTTP` | Hummingbird 2 HTTP/WebSocket runtime, proactive `DPoP-Nonce` header emission (`SwanDPoPNonce.swift`, `#9`), inbound migration XRPC fence (`SwanInboundMigrationXRPC.swift`, `#13`), wake-on-enqueue Space notification workers (`#17`), XRPC proxy routing, and `/account/api/**` portal handlers (`#7`). |
+| `SwanInterop` | `Sources/SwanInterop` | Interoperability test harnesses, reference PDS overlay bindings, and conformance runners. |
+| `swan` | `Sources/swan` | CLI executable (`ArgumentParser`) declaring 8 subcommands (`serve`, `account`, `export`, `backup`, `restore`, `verify`, `lab`, `firehose`). |
+| Account portal | `web/` | Svelte 5 / SvelteKit 2 / Vite 7 single-page application for `/account`, served under hash-pinned CSP. |
 
 ## Build and test commands
 
-Swan uses Swift Package Manager for backend components and npm for the account portal frontend.
-
-Full compilation (`swift build`) compiles multiple cryptographic and networking targets and typically takes about 68 seconds. Do not assume build steps are instant.
+Full compilation (`swift build`) compiles multiple cryptographic and networking targets (~68 seconds cold).
 
 ### Backend commands
 
-Build the entire package:
 ```bash
+# Build all targets
 swift build
-```
 
-Run all unit and integration tests:
-```bash
+# Run full test suite
 swift test
-```
 
-Run a specific test suite or test case:
-```bash
+# Run targeted suites
 swift test --filter SwanSQLiteTests
-swift test --filter SwanOAuthTests/testDPoPVerification
+swift test --filter SwanHTTPTests/RemoteOAuthAuthorizationServerHTTPTests
+
+# Run offline protocol profile verification (default subcommand)
+swift run swan verify
 ```
 
-Run the `swan` CLI executable:
-```bash
-swift run swan <subcommand> [flags]
-```
+### Account portal commands (`web/`)
 
-### Account portal commands
-
-The account portal lives in `web/`:
 ```bash
 cd web
-
-# Run TypeScript and Svelte type-checking
-npm run check
-
-# Run Vitest unit and integration tests
-npm test
-
-# Run Playwright browser tests against a local fixture
-npm run test:browser
-
-# Build production static SPA bundle
-npm run build
+npm run check          # TypeScript + Svelte check
+npm test               # Vitest unit/integration tests
+npm run test:browser   # Playwright browser suite
+npm run build          # Static SPA bundle for /account
 ```
 
 ## Storage planes and per-account isolation
 
-Swan separates persistent state into three distinct storage planes in the data directory:
+Swan separates persistent state into three distinct SQLite planes in the data directory:
 
-1. **Control plane (`control.sqlite`)**: Contains accounts, identity bindings, MFA factors, portal sessions, OAuth tokens, outboxes, actor preferences, crawler announcements, and the resolved-lexicon cache.
-2. **Account repository plane (`<did>.sqlite`)**: One dedicated database per provisioned account, stored under `actors/<digest-prefix-2>/<digest>.sqlite` where digest is `SHA256(did)` in hex. Holds public repository records, MST blocks, signed commits, and private space records.
-3. **Firehose plane (`firehose.sqlite`)**: Contains public event sequencing, frame logs, and diff CAR archives.
+1. **Control plane (`control.sqlite`)**: Accounts, identity bindings, pending inbound-migration markers, invite ledgers, MFA factors, portal sessions, OAuth tokens, notification outboxes, actor preferences, crawler announcements, and the resolved-lexicon cache.
+2. **Account repository plane (`<did>.sqlite`)**: One dedicated database per account under `actors/<digest-prefix-2>/<digest>.sqlite` (`digest = hex(SHA256(did))`). Holds public repository records, MST blocks, signed commits, and private Space records/oplogs.
+3. **Firehose plane (`firehose.sqlite`)**: Public event sequencing, frame logs, and diff CAR archives.
 
-Blobs are stored by content digest under `blobs/`, and encrypted account keys reside in `keys/`.
+Blobs are content-addressed under `blobs/`, and KEK-encrypted account key envelopes reside in `keys/`.
 
 ### Isolation rules
 
-- Per-account repository data must remain isolated in `<did>.sqlite`. Repository records deliberately never flow into `control.sqlite`.
-- SQLite connections configure `PRAGMA busy_timeout = 5000`, `PRAGMA journal_mode = WAL`, and `PRAGMA foreign_keys = ON`.
-- `SQLiteProtectedPaths` enforces exact POSIX permissions: directories must be `0700` and database files `0600`, owned by the current process EUID. Retained directory file descriptors validate directory confinement before opening absolute database paths.
+- Per-account repository data must remain strictly inside `<did>.sqlite`; repository records never flow into `control.sqlite`.
+- SQLite connections enforce `PRAGMA busy_timeout = 5000`, `PRAGMA journal_mode = WAL`, and `PRAGMA foreign_keys = ON`.
+- `SQLiteProtectedPaths` enforces `0700` directories and `0600` files owned by the process EUID using retained directory file descriptors.
 
-## Protocol profiles
+## Protocol profiles & Partridge cutover (`#18`)
 
-Swan uses protocol profile pins under `Profiles/*.json` to fix protocol versions, lexicon dependencies, and expected cryptographic hashes.
+- The active profile is `permissioned-data-0016-2026-11-12` (`Profiles/permissioned-data-0016-2026-11-12.json`), verified offline via `.lexicons.sha256` and `.generated-wire.sha256`.
+- Canonical Space URIs use `at:space/{spaceDid}/{spaceType}/{skey}` (`#6`).
+- Catbird encrypted history backup Spaces and wire/test fixtures use `blue.catbird.partridge.*` (`#18`, replacing `blue.catbird.labyrinth.*`). Neither `com.atproto.space.*` nor `blue.catbird.*` may ever be forwarded through the upstream XRPC pipethrough proxy.
+- `Scripts/generate-space-descriptors.py` regenerates `Sources/SwanSpacesWire/SwanSpacesWire.swift`; `Sources/SwanPublicWire/Generated` is verified in CI by `Scripts/verify-public-wire-generation.sh` and must never be hand-edited.
 
-- The active profile in source is `permissioned-data-0016-2026-11-12` (defined in `Profiles/permissioned-data-0016-2026-11-12.json`).
-- Profile pins specify SHA-256 hashes of lexicon definitions (`.lexicons.sha256`) and the compact generated wire registry (`.generated-wire.sha256`).
-- `Scripts/generate-space-descriptors.py` regenerates `Sources/SwanSpacesWire/SwanSpacesWire.swift`; generated code is never refreshed during a normal `swift build`.
-
-## Generated-code boundary
-
-The directory `Sources/SwanPublicWire/Generated` contains Swift code generated from pinned lexicon schemas by an external Petrel generator workspace.
-
-- Never manually edit files in `Sources/SwanPublicWire/Generated`.
-- The CI gate `Scripts/verify-public-wire-generation.sh` ensures generated sources match the pinned profile byte-for-byte.
-- To run public wire generation verification locally, provide the generator path via environment variables:
-```bash
-export PETREL_GENERATOR_ROOT="/path/to/petrel-generator"
-export PETREL_GENERATOR_ENTRYPOINT="run.py"
-./Scripts/verify-public-wire-generation.sh
-```
 ## Security invariants
 
-When modifying Swan code, you must preserve these security boundaries:
-
-1. **Exposure prevention**: Permissioned records and private space data must never reach a public repository, public blob namespace, server log line, error message, or test fixture.
-2. **Read-only space credentials**: Space credentials presented to a repository host are read-only tokens. They are never write capabilities. Repository writes require an OAuth scope covering the authenticated account's own `(space, repo)` pair.
-3. **Explicit authorization contexts**: All authorization is structured through `AuthorizationContext` (public, account OAuth, validated delegation exchange, self-only read, space credential, and service contexts). No repository API may accept an unvalidated boolean authenticated flag.
-4. **Secret handling**: Secrets (master encryption keys, operator secrets, session tokens, passwords, DPoP private keys, and intermediate key material) must never be accepted via environment variable interpolation. They must be loaded from owner-only (`0600`) files (such as `--operator-secret-file` or `--master-key-file`).
-5. **Constant-time error paths and fixed diagnostics**: Authentication and cryptographic validation failure paths must execute in constant time and report errors using fixed diagnostic vocabularies rather than echoing credentials or raw inputs.
-6. **Delegation resolution**: Delegation JWTs resolve exclusively through local or pinned `#atproto` keys. Unknown issuers must never trigger dynamic DID, PLC, DNS, or HTTP network lookups.
-7. **HTTPS origin integrity authority**: The pinned HTTPS source origin is the exact-content integrity authority for permissioned repository content. Commitments must be checked against origin freshness witnesses with equivocation and stale-recovery detection.
-8. **PLC key cache bounded staleness**: The PLC space-credential and delegation public-key cache enforces a bounded 60-second lifetime with active eviction upon failed refresh, mitigating key-revocation latency without creating amplification vectors against the PLC directory.
-
-## Verify-first workflow
-
-The default subcommand for `swan` is `verify`:
-```bash
-swift run swan
-# equivalent to:
-swift run swan verify
-```
-
-The verify subcommand runs `OfflineProtocolProfileVerifier.verify`, checking that:
-- The pinned profile JSON (`Profiles/permissioned-data-0016-2026-11-12.json` by default) is syntactically and semantically valid.
-- The checked-in compact registry at `Sources/SwanSpacesWire/SwanSpacesWire.swift` matches its pinned SHA-256 digest without requiring network access.
-
-To verify pinned lexicons against an upstream reference repository:
-```bash
-swift run swan verify --reference-directory /path/to/atproto-reference
-```
+1. **Exposure prevention**: Permissioned records and private Space data must never leak to public repositories, public blob namespaces, firehose frames, server logs, error messages, or test fixtures.
+2. **Read-only Space credentials**: `atproto-space-credential+jwt` tokens are strictly read-only and `cnf.kid`-bound (RFC 9421 PoP). Repository writes require an OAuth grant explicitly naming the write actions and target `collection`s on the authenticated account's `(space, repo)` pair (`docs/oauth-scope-limits.md`).
+3. **Proactive `DPoP-Nonce` rotation (`#9`)**: Every response to a DPoP proof-bearing request across `/oauth/par`, `/oauth/token`, `/oauth/revoke`, localhost OAuth routes, and authenticated OAuth `/xrpc/*` resource handlers must emit a fresh `DPoP-Nonce` header (and expose `DPoP-Nonce` in CORS `Access-Control-Expose-Headers`), not solely `400`/`401` `use_dpop_nonce` challenge responses.
+4. **Inbound migration quarantine (`#13`)**: Accounts created via `--enable-inbound-migration` start `.deactivated` with a pending-migration marker; public reads, public record mutations, `getServiceAuth`, app passwords, and OAuth must remain blocked until `activateAccount` completes, and operator-deactivated accounts must never self-reactivate through migration endpoints. Deleting an account must also clean up any retained migration state.
+5. **Explicit authorization contexts**: Every storage and handler boundary takes a typed `AuthorizationContext` — never a raw boolean flag.
+6. **File-mounted secrets & constant-time diagnostics**: Master keys, OAuth keys, invite HMAC secrets, and operator secrets are read only from owner-only (`0600`) files, never environment variables. Auth failure paths use constant-time comparisons and fixed diagnostic stage tokens.
+7. **Bounded DID/PLC key caches (`#17`)**: Delegation JWTs resolve only against local or pinned `#atproto` keys (never arbitrary network fetches for unknown issuers), while PLC Space-credential key caches (60 s default, active eviction on failed refresh) and Space notification service DID caches bound staleness without amplification.

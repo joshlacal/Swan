@@ -1,28 +1,28 @@
 # Documentation index
 
-This directory contains technical documentation for Swan, a Swift-native AT Protocol Personal Data Server (PDS) and permissioned-data server running profile `permissioned-data-0016-2026-11-12`.
+This directory contains technical documentation for Swan, a Swift-native AT Protocol Personal Data Server (PDS) and AT Protocol Spaces (`#atproto_spaces`) host running profile `permissioned-data-0016-2026-11-12` (canonical `at:space/` URIs, STAR v0.2 repository transport, and Partridge `blue.catbird.partridge.*` Spaces wire support from `#18`).
 
 ## Core documentation
 
-- [Swan architecture](architecture.md): Overview of the Hummingbird 2 server runtime, the three SQLite storage planes, the OAuth 2.1 and DPoP subsystem, the public firehose, the spaces engine, and the MFA subsystem.
-- [Server surfaces](server-surfaces.md): Technical specification for foreign handle resolution, interactive OAuth browser pages, the SvelteKit Account Management Portal, and XRPC proxy routing.
-- [Interoperability lab](interop-lab.md): Test harness and conformance matrix for validating Swan against reference AT Protocol implementations across public and permissioned-data profiles.
-- [Forum lab](forum-lab.md): Test environment and verification fixtures for multi-party permissioned-data spaces and threaded forum workloads.
-- [API reference](api-reference.md): Endpoint specifications for AT Protocol XRPC methods, OAuth 2.1 authorization endpoints, account portal REST APIs, and loopback management operations.
-- [Deployment guide](deployment-guide.md): Production deployment instructions covering Docker, native systemd service configuration, secrets management, CLI flags, and reverse proxy setup.
-- [Operational runbook](operational-runbook.md): Procedures for health monitoring, encrypted account backups, disaster recovery, key rotation, and database maintenance.
+- [Swan architecture](architecture.md): Hummingbird 2 runtime, the three isolated SQLite storage planes, OAuth 2.1 with proactive `DPoP-Nonce` rotation (`#9`), the public firehose, the `#atproto_spaces` permissioned Spaces engine (`#17`, `#18`), MFA step-up (`#7`), and invite-gated inbound PDS migration (`#13`).
+- [Server surfaces](server-surfaces.md): `DPoP-Nonce` emission and CORS exposure, `#atproto_spaces` & `blue.catbird.partridge.*` local routing, invite-gated inbound PDS migration fencing, foreign handle resolution, OAuth browser CSP stylesheets, the SvelteKit Account Portal, and XRPC pipethrough rules.
+- [API reference](api-reference.md): Endpoint specifications for public AT Protocol XRPC methods, `--enable-inbound-migration` routes, the permissioned Spaces plane, OAuth 2.1 authorization endpoints, `/account/api/*` portal REST routes, and loopback management operations.
+- [Deployment guide](deployment-guide.md): Production deployment with native `linux/amd64` provenance-attested GHCR images (`#10`) and systemd, file-mounted secrets, CLI flags, and reverse proxy configuration.
+- [Operational runbook](operational-runbook.md): Health monitoring, offline encrypted account backups, disaster recovery, key rotation, invite generation, and SQLite maintenance.
+- [Interoperability lab](interop-lab.md): Offline semantic verification and live multi-host harnesses validating Swan against reference AT Protocol implementations.
+- [Forum lab](forum-lab.md): Multi-writer permissioned-data test vehicle and deterministic thread merge fixtures.
 
 ## Security and protocol specifications
 
-- [Threat boundaries](threat-boundaries.md): Formal definitions of access control boundaries, cryptographic accumulators (LtHash), author commitments, and PLC key resolution caching.
-- [OAuth scope limits](oauth-scope-limits.md): Input budgets, grant limits, and protocol admission rules compared to upstream TypeScript reference implementations.
+- [Threat boundaries](threat-boundaries.md): Access control `AuthorizationContext` boundaries, LtHash16 commitments, HPKE `Export` response MACs, and bounded-staleness PLC key caches.
+- [OAuth scope limits](oauth-scope-limits.md): Raw vs. expanded OAuth grant budgets (`#11`), collection-enumerated `space:blue.catbird.partridge.*` write admission (`#18`), and deliberate divergences from upstream TypeScript `@atproto/oauth-provider`.
 
 ## Upgrade a Spaces installation
 
-See the [November 12 migration](migrations/2026-11-12-spaces.md) for STAR snapshots, authenticated reads and sync registration.
+See the [November 12 migration](migrations/2026-11-12-spaces.md) for STAR v0.2 snapshots, HPKE `Export` authenticated reads, and `authorizeSpaceSync` registration, and deploy `blue.catbird.partridge.*` clients/servers together following the `#18` namespace cutover.
 
 ## Research notes
 
-- [Permissioned data repin scope](notes/permissioned-data-repin-scope.md): Engineering analysis examining lexicon differences, scope grammars, and type requirements for re-pinning against upstream permissioned-data branches.
+- [Permissioned data repin scope](notes/permissioned-data-repin-scope.md): Engineering analysis of lexicon differences, scope grammars, and type requirements across upstream permissioned-data branches.
 
-The directories `docs/superpowers/` and `docs/security/` contain internal engineering logs and audit records; they are retained for development provenance rather than user-facing documentation.
+The directories `.superpowers/` and `docs/security/` hold historical audit and engineering provenance records.
