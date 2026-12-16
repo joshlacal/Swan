@@ -19,7 +19,7 @@ All XRPC endpoints are mounted under `/xrpc/`. Responses use JSON encoding with 
 - **Method**: `GET`
 - **Authentication**: None
 - **Parameters**: None
-- **Returns**: JSON object containing `did` (service DID, e.g. `did:web:example.com`), `availableUserDomains` (array of supported domain suffixes configured via `--available-user-domains`), `inviteCodeRequired` (boolean; `true` when signup policy is `inviteRequired` or when `--enable-inbound-migration` is enabled), and `swanProfile` (active permissioned profile ID, e.g. `permissioned-data-0016-2026-10-22`).
+- **Returns**: JSON object containing `did` (service DID, e.g. `did:web:example.com`), `availableUserDomains` (array of supported domain suffixes configured via `--available-user-domains`), `inviteCodeRequired` (boolean; `true` when signup policy is `inviteRequired` or when `--enable-inbound-migration` is enabled), and `swanProfile` (active permissioned profile ID, e.g. `permissioned-data-0016-2026-11-12`).
 
 #### `community.lexicon.service.describe`
 - **Method**: `GET`
@@ -344,7 +344,7 @@ When an inbound request under `/xrpc/**` matches no exact local route, Swan eval
 
 ## Permissioned spaces plane
 
-Swan implements the `permissioned-data-0016-2026-11-12` profile for access-controlled collaborative data spaces. XRPC methods are mounted under `/xrpc/`. The [method registry](../Sources/SwanSpacesWire/SwanSpacesWire.swift) lists request types, encodings and declared errors. The [migration notes](migrations/2026-11-12-spaces.md) describe the wire cutover. Space references are `at:space/{spaceDid}/{spaceType}/{skey}` URIs (records in a space: `at:space/{spaceDid}/{spaceType}/{skey}/{authorDid}/{collection}/{rkey}`), not bare DIDs; the spaces alpha form `at://{spaceDid}/space/...` and handle authorities are rejected with `400 InvalidRequest`. A space has exactly one policy, a tagged object whose `$type` is `com.atproto.personalspace.policy`, `com.atproto.memberspace.policy` or `com.atproto.managedspace.policy`. The retired `com.atproto.simplespace.*` routes answer `404 Not Found` and are never proxied.
+Swan implements the `permissioned-data-0016-2026-11-12` profile for access-controlled collaborative data spaces. XRPC methods are mounted under `/xrpc/`. The [method registry](../Sources/SwanSpacesWire/SwanSpacesWire.swift) lists request types, encodings and declared errors. The [migration notes](migrations/2026-11-12-spaces.md) describe the wire cutover. Space references are `at:space/{spaceDid}/{spaceType}/{skey}` URIs (records in a space: `at:space/{spaceDid}/{spaceType}/{skey}/{authorDid}/{collection}/{rkey}`), not bare DIDs; the spaces alpha form `at://{spaceDid}/space/...` and handle authorities are rejected with `400 InvalidRequest`. A space has exactly one policy, a tagged object whose `$type` is `com.atproto.personalspace.policy`, `com.atproto.memberspace.policy` or `com.atproto.managedspace.policy`. Catbird encrypted chat history backup Spaces use `blue.catbird.partridge.*` (`#18`, replacing `blue.catbird.labyrinth.*`). The retired `com.atproto.simplespace.*` routes answer `404 Not Found` and are never proxied.
 
 ### Space lifecycle (`com.atproto.space.*`)
 

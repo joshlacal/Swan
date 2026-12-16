@@ -1,76 +1,67 @@
 # Server operation and exposed surfaces
 
-This document describes Swan's server-side operational surfaces, network resolution rules, browser authentication interfaces, XRPC proxy routing, and operator diagnostic logging.
+This document describes Swan's server-side operational surfaces: proactive `DPoP-Nonce` emission, AT Protocol Spaces hosting (`#atproto_spaces` and Partridge `blue.catbird.partridge.*`), invite-gated inbound PDS migration, foreign handle resolution, OAuth browser interfaces, the SvelteKit Account Portal, XRPC proxy routing, and operator diagnostic logging.
+
+## Proactive `DPoP-Nonce` emission and CORS exposure (`#9`)
+
+Swan rotates server-issued DPoP nonces (RFC 9449) across both its OAuth 2.1 authorization server and its XRPC protected resource endpoints (`Sources/SwanHTTP/SwanDPoPNonce.swift`):
+
+- Every response to a request carrying a `DPoP` proof header — across `/oauth/par`, `/oauth/token`, `/oauth/revoke`, localhost OAuth development bridge routes, and authenticated OAuth `/xrpc/*` resource handlers (`getSession`, `getServiceAuth`, `getPreferences`/`putPreferences`, account email XRPC, permissioned Space reads/writes, and XRPC pipethrough) — includes a current `DPoP-Nonce` header on `2xx` and error responses alike, not solely on `400`/`401` `use_dpop_nonce` challenges.
+- `SwanCORSMiddleware` includes `DPoP-Nonce` in `Access-Control-Expose-Headers` so browser-based AT Protocol OAuth clients (such as `catmos-web`) can cache rotated nonces directly from ordinary API responses without extra challenge-retry round-trips.
+- Missing, malformed, or expired nonces still trigger a `use_dpop_nonce` challenge with a fresh `DPoP-Nonce` header; authorization-server token exchanges do not implicitly refresh a separate cached resource-plane nonce if no resource request was made.
+
+## AT Protocol Spaces hosting (`#atproto_spaces`, `#17`, `#18`)
+
+Swan hosts permissioned Spaces locally under profile `permissioned-data-0016-2026-11-12`:
+
+- **Canonical Space URIs & Partridge namespace (`#18`):** All Space endpoints require canonical `at:space/{spaceDid}/{spaceType}/{skey}` URIs (rejecting `at://{spaceDid}/space/...` alpha URIs and handle authorities with `400 InvalidRequest`). Catbird encrypted chat history backup Spaces and conformance vectors use `blue.catbird.partridge.*` (`blue.catbird.partridge.mailbox`, `blue.catbird.partridge.conversation`, and their `blue.catbird.partridge.*` record collections), replacing the retired `blue.catbird.labyrinth.*` namespace (`#18`).
+- **Low-latency Space notifications (`#17`):** Outbound `notifyRepoUpdate` and `notifySpaceUpdate` delivery caches resolved remote service DID documents (within bounded staleness) and wakes peer-pinned notification workers immediately upon outbox enqueue rather than waiting for background poll ticks.
+- **Strict local ownership:** `com.atproto.space.*`, `com.atproto.memberspace.*`, `com.atproto.managedspace.*`, `com.atproto.personalspace.*`, and `blue.catbird.*` are never forwarded through the XRPC pipethrough proxy.
+
+## Invite-gated inbound PDS migration (`--enable-inbound-migration`, `#13`)
+
+Passing `--enable-inbound-migration` to `swan serve` (alongside `--enable-legacy-sessions`, `--enable-public-repository-mutations`, an invite HMAC secret, and an account KEK) exposes the standard AT Protocol inbound migration surface compatible with PDS MOOver (`Sources/SwanHTTP/SwanInboundMigrationXRPC.swift`):
+
+- **Invite + service-auth admission:** `com.atproto.server.createAccount` with an existing `did:plc:` DID requires a valid offline-minted invite code (`swan account create-invite`, even when `--signup-policy closed`) and a single-use Bearer service-auth JWT signed by the migrating DID's current `#atproto` key. Custom domain handles are verified before cutover, and adopted PLC operation history is preserved.
+- **Pending-cutover quarantine:** Imported accounts remain `.deactivated` with a dedicated pending-inbound-migration flag until `com.atproto.server.activateAccount` succeeds. While pending cutover, public reads, public mutations, `getServiceAuth`, app passwords, and OAuth are denied; password Bearer sessions are admitted exclusively on the migration import allowlist (including `com.atproto.space.importSpaceMeta` and `com.atproto.space.importRepo` for migrating Spaces Public Beta repositories). Accounts deactivated by an operator cannot invoke migration endpoints to self-activate, and permanent account deletion purges any residual migration state.
 
 ## Foreign handle resolution
 
-By default, Swan's `com.atproto.identity.resolveHandle` endpoint answers only for accounts provisioned locally in `control.sqlite`. A query for any handle not held by the local host fails immediately with an `InvalidRequest` error. This is a deliberate divergence from reference AT Protocol PDS implementations (such as `bsky.social`), which resolve arbitrary public handles across the network.
+By default, Swan's `com.atproto.identity.resolveHandle` endpoint answers only for accounts provisioned locally in `control.sqlite`; unmanaged handles fail immediately with `InvalidRequest`.
 
-To allow Swan to resolve external handles across the network, pass `--enable-foreign-handle-resolution` (disabled by default) to `swan serve`.
-
-When enabled, `com.atproto.identity.resolveHandle` uses DNS TXT records (`_atproto.<handle>`) and HTTP lookups at `https://<handle>/.well-known/atproto-did` with `did:web` claim verification.
-
-To prevent Server-Side Request Forgery (SSRF) and unauthorized scanning of internal infrastructure:
-- Lookups for reserved Top-Level Domains (TLDs) are rejected before any network request is issued.
-- Lookups resolving to non-public or loopback IP addresses are blocked.
-
-Resolution results are cached in memory:
-- Successful lookups (hits) are cached for 5 minutes.
-- Failed lookups (misses) are cached for 30 seconds.
-- Concurrent requests for the same handle use single-flight deduplication to prevent outbound request storms.
+To allow external resolution across DNS TXT (`_atproto.<handle>`) and HTTPS (`https://<handle>/.well-known/atproto-did` with `did:web` claim verification), pass `--enable-foreign-handle-resolution` to `swan serve`. Reserved TLDs and non-public/loopback IPs are blocked against SSRF; hits cache for 5 minutes, misses cache for 30 seconds, and concurrent lookups share single-flight deduplication.
 
 ## OAuth browser surfaces and stylesheet maintenance
 
-Swan provides interactive OAuth browser pages for login, authorization consent, and multi-factor authentication (MFA) second-factor ceremonies. These pages are implemented with daisyUI in `Sources/SwanHTTP/SwanBrowserPages.swift` and are shared between the production authorization server and the localhost development bridge.
+Interactive OAuth login, consent, and MFA second-factor pages live in `Sources/SwanHTTP/SwanBrowserPages.swift` (shared between remote OAuth and the localhost development bridge):
 
-### Content security policy and styling
+- Stylesheets are inlined and protected by runtime SHA-256 CSP hashing (`SwanBrowserPages.browserStyleCSPSource` -> `default-src 'none'; style-src 'sha256-<hash>'`, zero `'unsafe-inline'`, zero external origins, automatic `prefers-color-scheme` dark/light adaptation).
+- After adding or modifying CSS classes in `SwanBrowserPages.swift` or `ScopeDescription.swift`, regenerate `Sources/SwanHTTP/SwanBrowserStyleSheet.swift` via:
 
-The stylesheet is inlined directly into served HTML pages. Security is enforced through Content Security Policy (CSP) hash validation:
-- The HTTP runtime computes a runtime SHA-256 hash from the exact inlined stylesheet bytes (`SwanBrowserPages.browserStyleCSPSource`).
-- The response header includes `style-src 'sha256-<hash>'`.
-- `default-src 'none'` is enforced with no `'unsafe-inline'` directive and no external origin dependencies.
-- Dark and light themes adapt automatically using the browser's `prefers-color-scheme` media query.
+  ```sh
+  ./Scripts/build-browser-css.sh
+  ```
 
-### Rebuilding the stylesheet
+## Account portal (`/account`, `#7`)
 
-The CSS stylesheet is embedded in `Sources/SwanHTTP/SwanBrowserStyleSheet.swift` and is tree-shaken during compilation. Unused CSS classes are stripped from the binary.
+The account management SPA at `/account` is built from `web/` (Svelte 5 / SvelteKit 2 / daisyUI) into `/usr/local/share/swan/account` (`--account-portal-directory` override on `swan serve`) and talks to `/account/api/*` using `__Host-swan-session` cookies and `X-Swan-CSRF` headers.
 
-If you add or modify any class name in `SwanBrowserPages.swift` or `ScopeDescription.swift`, you must rebuild the embedded stylesheet:
-
-```sh
-./Scripts/build-browser-css.sh
-```
-
-## Account portal
-
-The account management interface at `/account` is a SvelteKit web application located in `web/`.
-
-During container builds, the Dockerfile's `account-web-build` stage compiles the static assets. The runtime server hosts these assets from `/usr/local/share/swan/account` by default. You can override the asset directory using the `--account-portal-directory` option on `swan serve`.
-
-The account portal uses daisyUI styling matching the OAuth browser login pages. The standalone legacy stylesheet at `/account/auth-tokens.css` has been removed in favor of this integrated frontend build.
+`POST /account/api/password` (`#7`) supports in-portal password changes: accounts with enrolled MFA must present a fresh second-factor step-up receipt, and Swan revokes all other management sessions after rotating the Argon2id hash (explicitly reporting if any sibling session could not be revoked).
 
 ## XRPC proxy routing and destination dispatch
 
-Swan transparently proxies unsupported XRPC requests to upstream AT Protocol services.
+Swan proxies non-local XRPC calls by namespace prefix so newly added upstream Bluesky methods do not 404 behind local lexicon pins:
 
-### Admission rules
-
-Swan admits proxy requests by namespace prefix, not by membership in the generated lexicon registry:
-- Admitted namespace prefixes: `app.bsky.*`, `chat.bsky.*`, `tools.ozone.*`.
-- Admitted exact NSIDs: `com.atproto.moderation.createReport`, `com.atproto.label.queryLabels`.
-
-Admission by namespace prefix prevents proxy rejection when the local lexicon pin lags behind upstream releases. Gating proxying on static registry membership caused newly released upstream methods (such as `chat.bsky.convo.getUnreadCounts` and `app.bsky.video.*`) to fail with 404 errors.
-
-### Destination dispatch
-
-Routing behavior depends on the requested namespace and client headers:
-- `chat.bsky.*` and `tools.ozone.*`: Require the client to provide an `atproto-proxy` header formatted as `<did>#<service-id>`. If the header is missing, the request fails with HTTP 404.
-- `app.bsky.*`: When no `atproto-proxy` header is present, the request forwards directly to the configured AppView endpoint specified by `--appview-url` and `--appview-did`.
-- Denied namespaces: Swan-owned namespaces (`com.atproto.space.*`, `blue.catbird.*`) and local account state endpoints within proxyable namespaces (`app.bsky.actor.getPreferences`, `app.bsky.actor.putPreferences`) are denied proxy admission and are never forwarded upstream.
+- **Admitted prefixes:** `app.bsky.*`, `chat.bsky.*`, `tools.ozone.*`.
+- **Admitted exact NSIDs:** `com.atproto.moderation.createReport`, `com.atproto.label.queryLabels`.
+- **Dispatch rules:**
+  - `chat.bsky.*` and `tools.ozone.*` require an explicit `atproto-proxy: <did>#<service-id>` header (404 if omitted).
+  - `app.bsky.*` forwards to `--appview-url` / `--appview-did` when no `atproto-proxy` header is supplied (except `app.bsky.actor.getPreferences` and `app.bsky.actor.putPreferences`, which are always served locally).
+  - **Denied namespaces:** `com.atproto.space.*` (and `memberspace` / `managedspace` / `personalspace`) and `blue.catbird.*` are strictly local / unproxied.
 
 ## Operator diagnostics and failure logs
 
-Swan produces structured log entries for authentication and proxy failures to aid debugging without exposing credentials or sensitive user data:
+Structured diagnostic logs never emit passwords, factor codes, or service-auth tokens:
 
-- `legacy createSession rejected`: Emitted when legacy password authentication or app-password verification fails on `com.atproto.server.createSession`. The log includes a structured `stage=` field with fixed values (`identifier_unresolved`, `no_credential_matched`, `auth_factor_token_required`, `rate_limited`, `malformed_request`, `token_rejected`, `unavailable`) and `factorToken=absent|empty|present`. Passwords and tokens are never logged.
-- `xrpc pipethrough upstream failed`: Emitted when an outbound request to an upstream service (such as the AppView or an `atproto-proxy` target) fails. The log includes `nsid=` (the requested XRPC method), `host=` (the destination hostname), and `reason=` (the transport error, such as DNS failure, connection timeout, or TLS handshake error). Service authentication tokens are never logged.
+- `legacy createSession rejected`: Fixed `stage=` enum (`identifier_unresolved`, `no_credential_matched`, `auth_factor_token_required`, `rate_limited`, `malformed_request`, `token_rejected`, `unavailable`) plus `factorToken=absent|empty|present`.
+- `xrpc pipethrough upstream failed`: `nsid=`, `host=`, and transport `reason=`.
