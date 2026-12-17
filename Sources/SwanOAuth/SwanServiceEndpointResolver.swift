@@ -424,7 +424,9 @@ public struct SwanPeerPinnedDIDDocumentFetcher: SwanDIDDocumentFetching {
               components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil,
               components.percentEncodedPath.isEmpty || components.percentEncodedPath == "/",
-              scheme == "https" || (scheme == "http" && host == "localhost") else {
+              scheme == "https"
+                || (scheme == "http" && (host.lowercased() == "localhost"
+                    || documents.policy.allowedPlaintextHTTPHosts.contains(host.lowercased()))) else {
             throw SwanError.malformed("PLC directory origin for DID resolution is invalid")
         }
         self.documents = documents

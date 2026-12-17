@@ -61,6 +61,13 @@ public struct VerifiedSpaceServiceAuthentication: Sendable, Equatable {
 /// only: an incoming notification never triggers DID/PLC/DNS/HTTP discovery.
 public protocol SpaceServicePublicKeyResolver: Sendable {
     func publicKey(for issuer: String) async throws -> PermissionedDataJWTVerificationKey?
+    func refreshedPublicKey(for issuer: String) async throws -> PermissionedDataJWTVerificationKey?
+}
+
+public extension SpaceServicePublicKeyResolver {
+    func refreshedPublicKey(for issuer: String) async throws -> PermissionedDataJWTVerificationKey? {
+        nil
+    }
 }
 
 public protocol SpaceServiceAuthenticationVerifier: Sendable {
@@ -304,7 +311,32 @@ public struct DurableSpaceServiceAuthenticationVerifier: SpaceServiceAuthenticat
                 maximumLifetime: configuration.maximumLifetime
             )
         } catch {
-            throw SwanError.unauthorized("service authentication is invalid")
+            let refreshedKey: PermissionedDataJWTVerificationKey?
+            do {
+                refreshedKey = try await publicKeys.refreshedPublicKey(for: inspected.claims.iss)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                refreshedKey = nil
+            }
+            guard let refreshedKey,
+                  refreshedKey.deterministicIdentity != key.deterministicIdentity else {
+                throw SwanError.unauthorized("service authentication is invalid")
+            }
+            do {
+                claims = try SpaceServiceJWT.verify(
+                    compact,
+                    publicKey: refreshedKey,
+                    expectedAudience: expectedAudience,
+                    expectedMethod: expectedMethod,
+                    expectedRequestBodyDigest: expectedRequestBodyDigest,
+                    now: now,
+                    clockSkew: configuration.clockSkew,
+                    maximumLifetime: configuration.maximumLifetime
+                )
+            } catch {
+                throw SwanError.unauthorized("service authentication is invalid")
+            }
         }
         guard claims.lxm == expectedMethod,
               validServiceMethod(expectedMethod),

@@ -229,6 +229,44 @@ final class DeploymentStartupInterlockTests: XCTestCase {
         )
     }
 
+    func testAdditionalTrustRootsIsRefusedOnAPubliclyReachableOriginAndPermittedInLab() throws {
+        XCTAssertThrowsError(
+            try SwanCommand.Serve.requireAdditionalTrustRootsStaysOffPublicOrigins(
+                notificationConfigurationSelectsAdditionalTrustRoots: true,
+                publicURL: try Self.url("https://swan.catbird.blue")
+            )
+        ) { error in
+            let validation = error as? ValidationError
+            XCTAssertNotNil(validation, "\(error)")
+            XCTAssertTrue(
+                validation?.message.contains("additionalTrustRootsPEM") ?? false,
+                validation?.message ?? "\(error)"
+            )
+        }
+        XCTAssertNoThrow(
+            try SwanCommand.Serve.requireAdditionalTrustRootsStaysOffPublicOrigins(
+                notificationConfigurationSelectsAdditionalTrustRoots: true,
+                publicURL: try Self.url("https://swan.test")
+            )
+        )
+        XCTAssertNoThrow(
+            try SwanCommand.Serve.requireAdditionalTrustRootsStaysOffPublicOrigins(
+                notificationConfigurationSelectsAdditionalTrustRoots: false,
+                publicURL: try Self.url("https://swan.catbird.blue")
+            )
+        )
+        XCTAssertTrue(
+            ServeNotificationRuntime.selectsAdditionalTrustRoots(
+                from: Data(#"{"additionalTrustRootsPEM":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"}"#.utf8)
+            )
+        )
+        XCTAssertFalse(
+            ServeNotificationRuntime.selectsAdditionalTrustRoots(
+                from: Data(#"{"additionalTrustRootsPEM":"   "}"#.utf8)
+            )
+        )
+    }
+
     // MARK: - F13: an advertised endpoint must have a route
 
     /// The no-op half. Every profile artifact that ships resolves to a surface

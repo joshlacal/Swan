@@ -12,18 +12,21 @@ import SwanCore
 /// SNI, so literal pinning cannot bypass certificate name verification.
 public struct NIOPeerPinnedOAuthDocumentTransport: OAuthRemoteTransport {
     private let maximumTransportTimeout: TimeInterval
+    private let allowedPlaintextHTTPHosts: Set<String>
     private let resources: OAuthPeerPinnedNIOClientResources
 
     public init(
         maximumTransportTimeout: TimeInterval = 5,
-        additionalTrustRootsPEM: Data? = nil
+        additionalTrustRootsPEM: Data? = nil,
+        allowedPlaintextHTTPHosts: Set<String> = []
     ) throws {
         guard maximumTransportTimeout > 0, maximumTransportTimeout <= 30,
               maximumTransportTimeout.isFinite,
-              additionalTrustRootsPEM.map({ !$0.isEmpty && $0.count <= 128 * 1_024 }) ?? true else {
+              additionalTrustRootsPEM.map({ !$0.isEmpty && $0.count <= 512 * 1_024 }) ?? true else {
             throw SwanError.malformed("peer-pinned OAuth document transport configuration is invalid")
         }
         self.maximumTransportTimeout = maximumTransportTimeout
+        self.allowedPlaintextHTTPHosts = Set(allowedPlaintextHTTPHosts.map { $0.lowercased() })
         resources = try OAuthPeerPinnedNIOClientResources(
             additionalTrustRootsPEM: additionalTrustRootsPEM
         )
@@ -45,7 +48,9 @@ public struct NIOPeerPinnedOAuthDocumentTransport: OAuthRemoteTransport {
               let peer = approvedPeers.sorted(by: { $0.description < $1.description }).first else {
             throw SwanError.unauthorized("OAuth document request is not peer-pinned")
         }
-        guard scheme == "https" || (scheme == "http" && hostname == "localhost") else {
+        let normalizedHost = hostname.lowercased()
+        guard scheme == "https"
+            || (scheme == "http" && (normalizedHost == "localhost" || allowedPlaintextHTTPHosts.contains(normalizedHost))) else {
             throw SwanError.unauthorized("OAuth document URL scheme is invalid")
         }
         let port = components.port ?? (scheme == "https" ? 443 : 80)
@@ -159,9 +164,24 @@ final class OAuthPeerPinnedNIOClientResources: @unchecked Sendable {
     init(additionalTrustRootsPEM: Data?) throws {
         var tls = TLSConfiguration.makeClientConfiguration()
         if let pem = additionalTrustRootsPEM {
-            tls.trustRoots = .certificates(
-                try NIOSSLCertificate.fromPEMBytes([UInt8](pem))
-            )
+            let certs = try NIOSSLCertificate.fromPEMBytes([UInt8](pem))
+            #if canImport(Darwin)
+            // On Apple platforms, leaving `trustRoots` at `.default` routes
+            // certificate verification through Apple's `SecTrust` even when
+            // `additionalTrustRoots` is set, rejecting self-signed lab/test CAs
+            // that fail stricter Apple SecTrust policies. Loading the platform
+            // CA bundle via `.file` alongside `additionalTrustRoots` keeps
+            // verification in BoringSSL while preserving both system roots and
+            // custom laboratory roots.
+            if FileManager.default.fileExists(atPath: "/etc/ssl/cert.pem") {
+                tls.trustRoots = .file("/etc/ssl/cert.pem")
+                tls.additionalTrustRoots = [.certificates(certs)]
+            } else {
+                tls.trustRoots = .certificates(certs)
+            }
+            #else
+            tls.additionalTrustRoots = [.certificates(certs)]
+            #endif
         }
         tlsContext = try NIOSSLContext(configuration: tls)
         eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)

@@ -74,6 +74,22 @@ public struct CompositeSpaceCredentialPublicKeyResolver:
         )
     }
 
+    public func refreshedPublicKey(
+        for issuer: String,
+        keyID: String
+    ) async throws -> PermissionedDataJWTVerificationKey? {
+        let localKey = try await local.publicKey(for: issuer, keyID: keyID)
+        let pinnedKey = try await pinned.publicKey(for: issuer, keyID: keyID)
+        if let known = try uniqueVerificationKey(
+            local: localKey,
+            pinned: pinnedKey,
+            conflict: "conflicting space credential verification keys"
+        ) {
+            return known
+        }
+        return try await remote?.refreshedPublicKey(for: issuer, keyID: keyID)
+    }
+
     private static func resolve(
         issuer: String,
         keyID: String,
@@ -156,6 +172,19 @@ public struct CompositeSpaceDelegationPublicKeyResolver:
         )
     }
 
+    public func refreshedPublicKey(
+        for issuer: String,
+        keyID: String
+    ) async throws -> PermissionedDataJWTVerificationKey? {
+        let known = try uniqueVerificationKey(
+            local: try await local.publicKey(for: issuer, keyID: keyID),
+            pinned: try await pinned.publicKey(for: issuer, keyID: keyID),
+            conflict: "conflicting space delegation verification keys"
+        )
+        if let known { return known }
+        return try await remote?.refreshedPublicKey(for: issuer, keyID: keyID)
+    }
+
     private static func resolve(
         issuer: String,
         keyID: String,
@@ -199,6 +228,12 @@ public struct CompositeSpaceServicePublicKeyResolver:
     }
 
     public func publicKey(
+        for issuer: String
+    ) async throws -> PermissionedDataJWTVerificationKey? {
+        try await Self.resolve(issuer: issuer, local: local, pinned: pinned)
+    }
+
+    public func refreshedPublicKey(
         for issuer: String
     ) async throws -> PermissionedDataJWTVerificationKey? {
         try await Self.resolve(issuer: issuer, local: local, pinned: pinned)

@@ -63,6 +63,7 @@ struct ServeNotificationRuntime {
     let destinations: StaticSwanSpaceNotificationDestinations
     let peerPinnedTransportConfiguration: NIOPeerPinnedOAuthPostTransport.Configuration
     let managingServiceAudience: String?
+    let plcConfiguration: PLCClientConfiguration?
 
     private struct Configuration: Decodable {
         let credentialPublicKeys: [CredentialKey]
@@ -73,6 +74,7 @@ struct ServeNotificationRuntime {
         let managingServiceAudience: String?
         let credentialKeyPLC: CredentialKeyPLC?
         let delegationKeyPLC: DelegationKeyPLC?
+        let additionalTrustRootsPEM: String?
     }
 
     static func kemBackfillPLCConfiguration(_ material: ValidatedStartupMaterial?) throws -> PLCClientConfiguration {
@@ -162,6 +164,18 @@ struct ServeNotificationRuntime {
         return (selection.credentialKeyPLC?.laboratory ?? false)
             || (selection.delegationKeyPLC?.laboratory ?? false)
     }
+    static func selectsAdditionalTrustRoots(from data: Data) -> Bool {
+        struct TrustSelection: Decodable {
+            let additionalTrustRootsPEM: String?
+        }
+        guard data.count > 0, data.count <= 256 * 1_024,
+              let selection = try? JSONDecoder()
+              .decode(TrustSelection.self, from: data),
+              let pem = selection.additionalTrustRootsPEM
+        else { return false }
+        return !pem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     static func selectsLaboratoryPLC(from url: URL) -> Bool {
         guard let data = try? readBoundedRegularFileNoFollow(
             url,
@@ -172,18 +186,24 @@ struct ServeNotificationRuntime {
     }
     static func load(
         from url: URL,
-        continuityStore: any PLCCredentialKeyContinuityStore
+        continuityStore: any PLCCredentialKeyContinuityStore,
+        allowEmptyPLCAllowlist: Bool = false
     ) throws -> ServeNotificationRuntime {
         let data = try readBoundedRegularFileNoFollow(
             url,
             maximumBytes: 256 * 1_024,
             validationMessage: "--notification-config is unavailable"
         )
-        return try load(from: data, continuityStore: continuityStore)
+        return try load(
+            from: data,
+            continuityStore: continuityStore,
+            allowEmptyPLCAllowlist: allowEmptyPLCAllowlist
+        )
     }
     struct ValidatedStartupMaterial: Sendable {
         let rawData: Data
         let selectsLaboratoryPLC: Bool
+        let selectsAdditionalTrustRoots: Bool
     }
 
     /// Preflights and reads the notification configuration file once from disk
@@ -205,12 +225,18 @@ struct ServeNotificationRuntime {
             throw ValidationError("--notification-config has invalid size")
         }
         let lab = selectsLaboratoryPLC(from: data)
-        return ValidatedStartupMaterial(rawData: data, selectsLaboratoryPLC: lab)
+        let customRoots = selectsAdditionalTrustRoots(from: data)
+        return ValidatedStartupMaterial(
+            rawData: data,
+            selectsLaboratoryPLC: lab,
+            selectsAdditionalTrustRoots: customRoots
+        )
     }
 
     static func load(
         from data: Data,
-        continuityStore: any PLCCredentialKeyContinuityStore
+        continuityStore: any PLCCredentialKeyContinuityStore,
+        allowEmptyPLCAllowlist: Bool = false
     ) throws -> ServeNotificationRuntime {
         guard data.count > 0, data.count <= 256 * 1_024 else {
             throw ValidationError("--notification-config has invalid size")
@@ -233,11 +259,8 @@ struct ServeNotificationRuntime {
                 try servicePin(pin)
             }
             let remoteCredentialPublicKeys: (any SpaceCredentialPublicKeyResolver)?
+            let resolvedCredentialPLC: PLCClientConfiguration?
             if let plc = configuration.credentialKeyPLC {
-                let allowedIssuers = Set(configuration.authorityDestinations.map(\.key))
-                guard !allowedIssuers.isEmpty else {
-                    throw SwanError.malformed("notification PLC requires an authority allowlist")
-                }
                 guard let origin = URL(string: plc.origin) else {
                     throw SwanError.malformed("notification PLC origin is invalid")
                 }
@@ -253,15 +276,25 @@ struct ServeNotificationRuntime {
                     }
                     plcConfiguration = try PLCClientConfiguration.production(origin: origin)
                 }
-                remoteCredentialPublicKeys = try PLCSpaceCredentialPublicKeyResolver(
-                    configuration: plcConfiguration,
-                    continuityStore: continuityStore,
-                    allowedIssuers: allowedIssuers
-                )
+                resolvedCredentialPLC = plcConfiguration
+                let allowedIssuers = Set(configuration.authorityDestinations.map(\.key))
+                if !allowedIssuers.isEmpty {
+                    remoteCredentialPublicKeys = try PLCSpaceCredentialPublicKeyResolver(
+                        configuration: plcConfiguration,
+                        continuityStore: continuityStore,
+                        allowedIssuers: allowedIssuers
+                    )
+                } else if allowEmptyPLCAllowlist {
+                    remoteCredentialPublicKeys = nil
+                } else {
+                    throw SwanError.malformed("notification PLC requires an authority allowlist")
+                }
             } else {
+                resolvedCredentialPLC = nil
                 remoteCredentialPublicKeys = nil
             }
             let remoteDelegationPublicKeys: (any SpaceDelegationPublicKeyResolver)?
+            let resolvedDelegationPLC: PLCClientConfiguration?
             if let plc = configuration.delegationKeyPLC {
                 let allowedIssuers = Set(plc.allowedIssuers)
                 guard !allowedIssuers.isEmpty,
@@ -294,12 +327,14 @@ struct ServeNotificationRuntime {
                         origin: origin
                     )
                 }
+                resolvedDelegationPLC = plcConfiguration
                 remoteDelegationPublicKeys = try PLCSpaceCredentialPublicKeyResolver(
                     configuration: plcConfiguration,
                     continuityStore: continuityStore,
                     allowedIssuers: allowedIssuers
                 )
             } else {
+                resolvedDelegationPLC = nil
                 remoteDelegationPublicKeys = nil
             }
             var authorities: [String: SwanSpaceNotificationDestination] = [:]
@@ -320,6 +355,15 @@ struct ServeNotificationRuntime {
                 }
                 registrations[destination.key] = decoded.destination
                 try insertPeer(decoded.peer, for: decoded.destination.endpoint, into: &peers)
+            }
+            let additionalTrustRootsPEM: Data?
+            if let pem = configuration.additionalTrustRootsPEM {
+                guard !pem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw SwanError.malformed("additionalTrustRootsPEM cannot be empty")
+                }
+                additionalTrustRootsPEM = Data(pem.utf8)
+            } else {
+                additionalTrustRootsPEM = nil
             }
             let managedAudience = try resolveManagingServiceAudience(
                 requested: configuration.managingServiceAudience
@@ -342,8 +386,12 @@ struct ServeNotificationRuntime {
                 destinations: try StaticSwanSpaceNotificationDestinations(
                     authorityDestinations: authorities
                 ),
-                peerPinnedTransportConfiguration: try .init(endpointPeers: peers),
-                managingServiceAudience: managedAudience
+                peerPinnedTransportConfiguration: try .init(
+                    endpointPeers: peers,
+                    additionalTrustRootsPEM: additionalTrustRootsPEM
+                ),
+                managingServiceAudience: managedAudience,
+                plcConfiguration: resolvedCredentialPLC ?? resolvedDelegationPLC
             )
         } catch {
             throw ValidationError("--notification-config contains invalid pinned notification material")
@@ -366,8 +414,16 @@ struct ServeNotificationRuntime {
                 "managingServiceAudience",
                 "credentialKeyPLC",
                 "delegationKeyPLC",
+                "additionalTrustRootsPEM",
             ]
         )
+        if let rawPEM = configuration["additionalTrustRootsPEM"] {
+            guard let pem = rawPEM as? String,
+                  !pem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  pem.utf8.count <= 256 * 1_024 else {
+                throw ConfigurationShapeError.invalid
+            }
+        }
         try validateObjectArray(
             configuration["credentialPublicKeys"],
             allowed: [
@@ -882,7 +938,9 @@ struct ServePermissionedRuntime {
         spacesOpenInterop: SwanSpacesOpenInteropConfiguration? = nil,
         openFederation: SwanDIDDocumentSpaceResolver? = nil,
         notificationDeliveryEnabled: Bool = false,
-        allowLocalhostNotificationEndpoints: Bool = false
+        allowLocalhostNotificationEndpoints: Bool = false,
+        remoteNetworkAllowlist: OAuthRemoteNetworkAllowlist = .init(),
+        additionalTrustRootsPEM: Data? = nil
     ) async throws -> ServePermissionedRuntime {
         var credentialPublicKeys: (any SpaceCredentialPublicKeyResolver)?
         var delegationPublicKeys: (any SpaceDelegationPublicKeyResolver)?
@@ -947,7 +1005,8 @@ struct ServePermissionedRuntime {
                 let pinned = notification?.peerPinnedTransportConfiguration
                 let policy = try OAuthRemoteFetchPolicy(
                     allowLocalhostDevelopment:
-                        allowLocalhostNotificationEndpoints
+                        allowLocalhostNotificationEndpoints,
+                    networkAllowlist: remoteNetworkAllowlist
                 )
                 registrationConfirmer = HTTPSwanSpaceRegistrationConfirmer(
                     policy: policy,
@@ -956,6 +1015,7 @@ struct ServePermissionedRuntime {
                             endpointPeers: pinned?.endpointPeers ?? [:],
                             allowsDynamicPeerSelection: true,
                             additionalTrustRootsPEM: pinned?.additionalTrustRootsPEM
+                                ?? additionalTrustRootsPEM
                         )
                     )
                 )
@@ -2710,6 +2770,20 @@ extension SwanCommand {
             )
         }
 
+        static func requireAdditionalTrustRootsStaysOffPublicOrigins(
+            notificationConfigurationSelectsAdditionalTrustRoots: Bool,
+            publicURL: URL
+        ) throws {
+            guard notificationConfigurationSelectsAdditionalTrustRoots,
+                  Self.isPubliclyReachableHTTPSOrigin(publicURL)
+            else { return }
+            throw ValidationError(
+                "--notification-config selects additionalTrustRootsPEM, which "
+                    + "is refused when --public-url names a publicly reachable "
+                    + "HTTPS origin"
+            )
+        }
+
         /// Legacy sessions and their signing key move together, in BOTH
         /// directions.
         ///
@@ -3907,6 +3981,11 @@ extension SwanCommand {
                 allowlistedMetadataIPLiterals: oauthMetadataAllowedIPs,
                 publicURL: baseURL
             )
+            try Self.requireAdditionalTrustRootsStaysOffPublicOrigins(
+                notificationConfigurationSelectsAdditionalTrustRoots:
+                notificationStartupMaterial?.selectsAdditionalTrustRoots ?? false,
+                publicURL: baseURL
+            )
             let dataURL = URL(fileURLWithPath: dataDirectory)
             // Legacy bearer credentials are the one serve surface whose
             // mounted secrets must be validated as a single authority before
@@ -4134,20 +4213,61 @@ extension SwanCommand {
                 } else {
                     localhostOAuthConfiguration = nil
                 }
+                let notificationRuntime: ServeNotificationRuntime?
+                if let notificationStartupMaterial {
+                    notificationRuntime = try ServeNotificationRuntime.load(
+                        from: notificationStartupMaterial.rawData,
+                        continuityStore: controlDatabase,
+                        allowEmptyPLCAllowlist: enableSpacesOpenInterop
+                    )
+                } else {
+                    notificationRuntime = nil
+                }
+                guard !enableNotificationDelivery || notificationRuntime != nil else {
+                    throw ValidationError("--enable-notification-delivery requires --notification-config")
+                }
+                let isLaboratoryOrigin = !Self.isPubliclyReachableHTTPSOrigin(baseURL)
+                let laboratoryAdditionalTrustRootsPEM: Data?
+                if isLaboratoryOrigin {
+                    if let configuredPEM = notificationRuntime?.peerPinnedTransportConfiguration.additionalTrustRootsPEM {
+                        laboratoryAdditionalTrustRootsPEM = configuredPEM
+                    } else if let certFile = ProcessInfo.processInfo.environment["SSL_CERT_FILE"]?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                              !certFile.isEmpty,
+                              FileManager.default.fileExists(atPath: certFile) {
+                        laboratoryAdditionalTrustRootsPEM = try readBoundedRegularFileNoFollow(
+                            URL(fileURLWithPath: certFile).resolvingSymlinksInPath(),
+                            maximumBytes: 512 * 1_024,
+                            validationMessage: "SSL_CERT_FILE is unavailable"
+                        )
+                    } else {
+                        laboratoryAdditionalTrustRootsPEM = nil
+                    }
+                } else {
+                    laboratoryAdditionalTrustRootsPEM = nil
+                }
                 let needsRemoteClientMetadata =
                     enableOAuthAuthorizationServer || enableLocalSpaceInterop
+                var allowlistedIPs = Set<OAuthIPAddress>()
+                if needsRemoteClientMetadata {
+                    for text in oauthMetadataAllowedIPs {
+                        guard let address = OAuthIPAddress(literal: text) else {
+                            throw ValidationError(
+                                "--oauth-allow-metadata-ip must be a literal IPv4 or IPv6 address"
+                            )
+                        }
+                        allowlistedIPs.insert(address)
+                    }
+                } else {
+                    guard oauthMetadataAllowedIPs.isEmpty else {
+                        throw ValidationError(
+                            "--oauth-allow-metadata-ip requires --enable-oauth-authorization-server or --enable-local-space-interop"
+                        )
+                    }
+                }
                 let clientMetadataLoader: OAuthClientMetadataLoader?
                 if needsRemoteClientMetadata {
                     do {
-                        var allowlistedIPs = Set<OAuthIPAddress>()
-                        for text in oauthMetadataAllowedIPs {
-                            guard let address = OAuthIPAddress(literal: text) else {
-                                throw ValidationError(
-                                    "--oauth-allow-metadata-ip must be a literal IPv4 or IPv6 address"
-                                )
-                            }
-                            allowlistedIPs.insert(address)
-                        }
                         let fetchPolicy = try OAuthRemoteFetchPolicy(
                             allowLocalhostDevelopment:
                                 enableOAuthAuthorizationServer
@@ -4157,7 +4277,8 @@ extension SwanCommand {
                         let fetcher = OAuthRemoteDocumentFetcher(
                             policy: fetchPolicy,
                             transport: try NIOPeerPinnedOAuthDocumentTransport(
-                                maximumTransportTimeout: fetchPolicy.timeout
+                                maximumTransportTimeout: fetchPolicy.timeout,
+                                additionalTrustRootsPEM: laboratoryAdditionalTrustRootsPEM
                             )
                         )
                         clientMetadataLoader = try OAuthClientMetadataLoader(
@@ -4172,11 +4293,6 @@ extension SwanCommand {
                         )
                     }
                 } else {
-                    guard oauthMetadataAllowedIPs.isEmpty else {
-                        throw ValidationError(
-                            "--oauth-allow-metadata-ip requires --enable-oauth-authorization-server or --enable-local-space-interop"
-                        )
-                    }
                     clientMetadataLoader = nil
                 }
                 guard enableOAuthAuthorizationServer
@@ -4260,17 +4376,18 @@ extension SwanCommand {
                     clientAttestationPolicy =
                         UnavailableSpaceCredentialClientAttestationPolicy()
                 }
-                let notificationRuntime: ServeNotificationRuntime?
-                if let notificationStartupMaterial {
-                    notificationRuntime = try ServeNotificationRuntime.load(
-                        from: notificationStartupMaterial.rawData,
-                        continuityStore: controlDatabase
-                    )
+                let effectivePLCConfiguration =
+                    managementDeletionPLCConfiguration ?? notificationRuntime?.plcConfiguration
+                let allowedLaboratoryPLCHosts: Set<String>
+                if isLaboratoryOrigin,
+                   let plc = effectivePLCConfiguration,
+                   plc.isLaboratory,
+                   plc.origin.scheme?.lowercased() == "http",
+                   let host = plc.origin.host?.lowercased(),
+                   host != "localhost" {
+                    allowedLaboratoryPLCHosts = [host]
                 } else {
-                    notificationRuntime = nil
-                }
-                guard !enableNotificationDelivery || notificationRuntime != nil else {
-                    throw ValidationError("--enable-notification-delivery requires --notification-config")
+                    allowedLaboratoryPLCHosts = []
                 }
                 let permissionedRuntime: ServePermissionedRuntime
                 var openFederationResolver: SwanDIDDocumentSpaceResolver?
@@ -4280,7 +4397,11 @@ extension SwanCommand {
                     let notifyServiceResolver: SwanServiceEndpointResolver?
                     let didDocumentFetcher: SwanPeerPinnedDIDDocumentFetcher?
                     do {
-                        let policy = try OAuthRemoteFetchPolicy()
+                        let policy = try OAuthRemoteFetchPolicy(
+                            allowLocalhostDevelopment: isLaboratoryOrigin,
+                            networkAllowlist: .init(addresses: allowlistedIPs),
+                            allowedPlaintextHTTPHosts: allowedLaboratoryPLCHosts
+                        )
                         let fetcher = try SwanPeerPinnedDIDDocumentFetcher(
                             documents: OAuthRemoteDocumentFetcher(
                                 policy: policy,
@@ -4288,10 +4409,12 @@ extension SwanCommand {
                                     upstream: SystemOAuthHostnameResolver()
                                 ),
                                 transport: try NIOPeerPinnedOAuthDocumentTransport(
-                                    maximumTransportTimeout: policy.timeout
+                                    maximumTransportTimeout: policy.timeout,
+                                    additionalTrustRootsPEM: laboratoryAdditionalTrustRootsPEM,
+                                    allowedPlaintextHTTPHosts: allowedLaboratoryPLCHosts
                                 )
                             ),
-                            plcOrigin: managementDeletionPLCConfiguration?.origin
+                            plcOrigin: effectivePLCConfiguration?.origin
                                 ?? PLCClientConfiguration.defaultProductionOrigin
                         )
                         didDocumentFetcher = fetcher
@@ -4314,8 +4437,9 @@ extension SwanCommand {
                         spacesOpenInterop: enableSpacesOpenInterop ? .standard : nil,
                         openFederation: openFederationResolver,
                         notificationDeliveryEnabled: enableNotificationDelivery,
-                        allowLocalhostNotificationEndpoints:
-                            !Self.isPubliclyReachableHTTPSOrigin(baseURL)
+                        allowLocalhostNotificationEndpoints: isLaboratoryOrigin,
+                        remoteNetworkAllowlist: .init(addresses: allowlistedIPs),
+                        additionalTrustRootsPEM: laboratoryAdditionalTrustRootsPEM
                     )
                     // Ask the managing app through
                     // com.atproto.managedspace.checkAccess, signed as the
@@ -4323,14 +4447,20 @@ extension SwanCommand {
                     // requests fail as UpstreamFailure rather than becoming
                     // policy denials.
                     if let notifyServiceResolver, let localSpaceRuntime {
-                        let policy = try OAuthRemoteFetchPolicy(maximumBodyBytes: 4_096, timeout: 10)
+                        let policy = try OAuthRemoteFetchPolicy(
+                            allowLocalhostDevelopment: isLaboratoryOrigin,
+                            networkAllowlist: .init(addresses: allowlistedIPs),
+                            maximumBodyBytes: 4_096,
+                            timeout: 10
+                        )
                         await directory.setManagedSpaceAccessChecker(RemoteManagedSpaceAccessChecker(
                             resolver: notifyServiceResolver,
                             signer: localSpaceRuntime.notificationServiceIssuer,
                             policy: policy,
                             transport: NIOPeerPinnedOAuthPostTransport(configuration: try .init(
                                 endpointPeers: [:],
-                                allowsDynamicPeerSelection: true
+                                allowsDynamicPeerSelection: true,
+                                additionalTrustRootsPEM: laboratoryAdditionalTrustRootsPEM
                             ))
                         ))
                     }
@@ -4396,8 +4526,8 @@ extension SwanCommand {
                         let pinned = notificationRuntime.peerPinnedTransportConfiguration
                         poster = .init(
                             policy: try OAuthRemoteFetchPolicy(
-                                allowLocalhostDevelopment:
-                                    !Self.isPubliclyReachableHTTPSOrigin(baseURL)
+                                allowLocalhostDevelopment: isLaboratoryOrigin,
+                                networkAllowlist: .init(addresses: allowlistedIPs)
                             ),
                             transport: NIOPeerPinnedOAuthPostTransport(
                                 configuration: try .init(
@@ -4406,6 +4536,7 @@ extension SwanCommand {
                                     // operator pin by construction.
                                     allowsDynamicPeerSelection: true,
                                     additionalTrustRootsPEM: pinned.additionalTrustRootsPEM
+                                        ?? laboratoryAdditionalTrustRootsPEM
                                 )
                             )
                         )
@@ -4423,7 +4554,24 @@ extension SwanCommand {
                                 announcements: .init(database: database),
                                 serviceAuthentication: serviceIssuer,
                                 poster: poster,
-                                localAccounts: controlDatabase
+                                localAccounts: controlDatabase,
+                                localAuthoritySink: { writeNotification in
+                                    guard writeNotification.space.spaceType
+                                        != "blue.catbird.partridge.conversation" else {
+                                        return false
+                                    }
+                                    do {
+                                        try await directory.receiveSpaceWriteNotification(
+                                            writeNotification
+                                        )
+                                        return true
+                                    } catch is AuthorizedSimpleSpaceLifecycleError,
+                                            is AuthorizedSpaceWriteNotificationError,
+                                            SwanError.unauthorized,
+                                            SwanError.conflict {
+                                        return true
+                                    }
+                                }
                             )
                         },
                         makeSyncTransport: { _ in

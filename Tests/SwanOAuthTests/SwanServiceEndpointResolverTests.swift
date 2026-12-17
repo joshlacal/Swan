@@ -1021,4 +1021,41 @@ final class SwanServiceEndpointResolverCacheTests: XCTestCase {
         let count = await docs.fetchCount
         XCTAssertEqual(count, 2)
     }
+
+    func testPeerPinnedDIDDocumentFetcherAllowsPlaintextPLCOnlyWhenAllowlistedAndKeepsDIDWebHTTPS() throws {
+        let plcOrigin = URL(string: "http://plc:2582")!
+        let defaultTransport = try NIOPeerPinnedOAuthDocumentTransport()
+        let defaultFetcher = OAuthRemoteDocumentFetcher(
+            policy: try OAuthRemoteFetchPolicy(),
+            transport: defaultTransport
+        )
+        XCTAssertThrowsError(
+            try SwanPeerPinnedDIDDocumentFetcher(documents: defaultFetcher, plcOrigin: plcOrigin)
+        )
+
+        let peer = try XCTUnwrap(OAuthIPAddress(literal: "172.20.0.2"))
+        let labPolicy = try OAuthRemoteFetchPolicy(
+            networkAllowlist: .init(addresses: [peer]),
+            allowedPlaintextHTTPHosts: ["plc"]
+        )
+        let labTransport = try NIOPeerPinnedOAuthDocumentTransport(
+            allowedPlaintextHTTPHosts: ["plc"]
+        )
+        let labFetcher = try SwanPeerPinnedDIDDocumentFetcher(
+            documents: OAuthRemoteDocumentFetcher(policy: labPolicy, transport: labTransport),
+            plcOrigin: plcOrigin
+        )
+        let plcURL = try SwanPeerPinnedDIDDocumentFetcher.documentURL(
+            forDID: "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+            plcOrigin: plcOrigin
+        )
+        XCTAssertEqual(plcURL.absoluteString, "http://plc:2582/did:plc:ewvi7nxzyoun6zhxrhs64oiz")
+        _ = labFetcher
+
+        let webURL = try SwanPeerPinnedDIDDocumentFetcher.documentURL(
+            forDID: "did:web:harness.test",
+            plcOrigin: plcOrigin
+        )
+        XCTAssertEqual(webURL.scheme, "https")
+    }
 }

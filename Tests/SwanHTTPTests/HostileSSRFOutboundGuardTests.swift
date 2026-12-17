@@ -160,6 +160,36 @@ final class HostileSSRFOutboundGuardTests: XCTestCase {
         XCTAssertThrowsError(
             try devPolicy.validateURL(XCTUnwrap(URL(string: "http://localhost.:3000/xrpc/test")))
         )
+
+        // Laboratory plaintext HTTP host allowlist permits http://<host>:<port> ONLY
+        // when networkAllowlist contains the resolved peer, never public internet peers.
+        let composeV4 = try XCTUnwrap(OAuthIPAddress(literal: "172.20.0.2"))
+        let composeV6 = try XCTUnwrap(OAuthIPAddress(literal: "3fff:408::2"))
+        let labPLCPolicy = try OAuthRemoteFetchPolicy(
+            networkAllowlist: .init(addresses: [composeV4, composeV6]),
+            allowedPlaintextHTTPHosts: ["plc"]
+        )
+        let plcURL = try XCTUnwrap(URL(string: "http://plc:2582/did:plc:ewvi7nxzyoun6zhxrhs64oiz"))
+        let plcHost = try labPLCPolicy.validateURL(plcURL)
+        XCTAssertEqual(plcHost, "plc")
+        XCTAssertNoThrow(try labPLCPolicy.validateResolved([composeV4], host: plcHost, port: 2582))
+        XCTAssertNoThrow(try labPLCPolicy.validateResolved([composeV6], host: plcHost, port: 2582))
+        XCTAssertThrowsError(
+            try labPLCPolicy.validateResolved([publicPeer], host: plcHost, port: 2582),
+            "plaintext HTTP allowlisted host must never resolve to un-allowlisted public IPs"
+        )
+        XCTAssertThrowsError(
+            try labPLCPolicy.validateURL(XCTUnwrap(URL(string: "http://other:2582/did:plc:ewvi7nxzyoun6zhxrhs64oiz")))
+        )
+        XCTAssertThrowsError(
+            try OAuthRemoteFetchPolicy(allowedPlaintextHTTPHosts: ["plc"]).validateURL(plcURL),
+            "allowedPlaintextHTTPHosts requires a non-empty networkAllowlist"
+        )
+        let harnessURL = try XCTUnwrap(URL(string: "https://harness.test/xrpc/com.atproto.space.notifySpaceUpdate"))
+        let harnessHost = try labPLCPolicy.validateURL(harnessURL)
+        XCTAssertNoThrow(try labPLCPolicy.validateResolved([composeV4, composeV6], host: harnessHost, port: nil))
+        XCTAssertThrowsError(try productionPolicy.validateResolved([composeV4], host: harnessHost, port: nil))
+        XCTAssertThrowsError(try productionPolicy.validateResolved([composeV6], host: harnessHost, port: nil))
     }
 
     func testDIDWebWithCustomPortIsBlockedByProductionFetchPolicy() async throws {

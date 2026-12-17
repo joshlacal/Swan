@@ -57,7 +57,7 @@ public struct NIOPeerPinnedOAuthPostTransport: OAuthRemotePostTransport {
                       }
                       return scheme == "https" || scheme == "http"
                   }),
-                  additionalTrustRootsPEM.map({ !$0.isEmpty && $0.count <= 128 * 1_024 }) ?? true else {
+                  additionalTrustRootsPEM.map({ !$0.isEmpty && $0.count <= 512 * 1_024 }) ?? true else {
                 throw SwanError.malformed("peer-pinned notification transport configuration is invalid")
             }
             self.endpointPeers = endpointPeers

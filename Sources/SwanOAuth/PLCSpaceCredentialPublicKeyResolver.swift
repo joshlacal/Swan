@@ -379,6 +379,13 @@ public actor PLCSpaceCredentialPublicKeyResolver:
         return nil
     }
 
+    public func refreshedPublicKey(
+        for issuer: String,
+        keyID: String
+    ) async throws -> PermissionedDataJWTVerificationKey? {
+        nil
+    }
+
     private func state(
         for issuer: String,
         now: UInt64

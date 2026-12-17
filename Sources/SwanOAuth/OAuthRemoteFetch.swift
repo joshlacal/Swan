@@ -93,20 +93,35 @@ public struct OAuthRemoteNetworkAllowlist: Sendable, Equatable {
 public struct OAuthRemoteFetchPolicy: Sendable, Equatable {
     public let allowLocalhostDevelopment: Bool
     public let networkAllowlist: OAuthRemoteNetworkAllowlist
+    public let allowedPlaintextHTTPHosts: Set<String>
     public let maximumBodyBytes: Int
     public let timeout: TimeInterval
 
     public init(
         allowLocalhostDevelopment: Bool = false,
         networkAllowlist: OAuthRemoteNetworkAllowlist = .init(),
+        allowedPlaintextHTTPHosts: Set<String> = [],
         maximumBodyBytes: Int = 256 * 1024,
         timeout: TimeInterval = 5
     ) throws {
         guard (1_024 ... 1_048_576).contains(maximumBodyBytes), timeout > 0, timeout <= 30, timeout.isFinite else {
             throw SwanError.malformed("OAuth remote fetch policy bounds are invalid")
         }
+        var normalizedHosts = Set<String>()
+        for rawHost in allowedPlaintextHTTPHosts {
+            let normalized = rawHost.lowercased()
+            guard !normalized.isEmpty,
+                  !normalized.hasSuffix("."),
+                  !normalized.contains("%"),
+                  !normalized.contains(":"),
+                  normalized.utf8.allSatisfy({ (0x21 ... 0x7E).contains($0) }) else {
+                throw SwanError.malformed("OAuth remote fetch plaintext HTTP host allowlist is invalid")
+            }
+            normalizedHosts.insert(normalized)
+        }
         self.allowLocalhostDevelopment = allowLocalhostDevelopment
         self.networkAllowlist = networkAllowlist
+        self.allowedPlaintextHTTPHosts = normalizedHosts
         self.maximumBodyBytes = maximumBodyBytes
         self.timeout = timeout
     }
@@ -123,8 +138,14 @@ public struct OAuthRemoteFetchPolicy: Sendable, Equatable {
         // hatch.  Local XRPC services commonly use a non-default port and a
         // method path; keeping the host literal still prevents it from
         // becoming a general private-network allowance.
-        let localhostDevelopment = scheme == "http" && host == "localhost"
-        guard scheme == "https" || (allowLocalhostDevelopment && localhostDevelopment) else {
+        let normalizedHost = host.lowercased()
+        let localhostDevelopment = scheme == "http" && normalizedHost == "localhost"
+        let allowlistedLaboratoryHTTP = scheme == "http"
+            && allowedPlaintextHTTPHosts.contains(normalizedHost)
+            && !networkAllowlist.addresses.isEmpty
+        guard scheme == "https"
+            || (allowLocalhostDevelopment && localhostDevelopment)
+            || allowlistedLaboratoryHTTP else {
             throw SwanError.unauthorized("OAuth remote URL must use HTTPS")
         }
         let port = components.port
@@ -133,7 +154,7 @@ public struct OAuthRemoteFetchPolicy: Sendable, Equatable {
                 throw SwanError.unauthorized("OAuth remote URL port is invalid")
             }
             if scheme == "https", port != 443 {
-                let localhostHTTPSDevelopment = allowLocalhostDevelopment && host == "localhost"
+                let localhostHTTPSDevelopment = allowLocalhostDevelopment && normalizedHost == "localhost"
                 guard localhostHTTPSDevelopment || !networkAllowlist.addresses.isEmpty else {
                     throw SwanError.unauthorized("OAuth remote HTTPS URL must use default port 443")
                 }
@@ -165,7 +186,9 @@ public struct OAuthRemoteFetchPolicy: Sendable, Equatable {
 
     public func permits(_ address: OAuthIPAddress, forHost host: String, port: Int? = nil) -> Bool {
         if networkAllowlist.addresses.contains(address) { return true }
-        if allowLocalhostDevelopment && host == "localhost" && address.isLoopback { return true }
+        let normalizedHost = host.lowercased()
+        if allowLocalhostDevelopment && normalizedHost == "localhost" && address.isLoopback { return true }
+        if allowedPlaintextHTTPHosts.contains(normalizedHost) { return false }
         if let port, port != 443 { return false }
         return address.isPublicInternetAddress
     }

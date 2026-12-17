@@ -826,6 +826,65 @@ final class ServePermissionedRuntimeCompositionTests: XCTestCase, @unchecked Sen
         }
     }
 
+    func testNotificationConfigurationSupportsEmptyPLCAllowlistAndTrustRootsInOpenInterop() throws {
+        let testCAPEM = """
+        -----BEGIN CERTIFICATE-----
+        MIIDZDCCAkwCCQD0NlEDBAHjqjANBgkqhkiG9w0BAQsFADB0MQswCQYDVQQGEwJV
+        SzESMBAGA1UECAwJRWRpbmJ1cmdoMRIwEAYDVQQHDAlFZGluYnVyZ2gxFDASBgNV
+        BAoMC0h1bW1pbmdiaXJkMQswCQYDVQQLDAJDQTEaMBgGA1UEAwwRaHVtbWluZ2Jp
+        cmQuY29kZXMwHhcNMjUwMTI3MDg1NTM5WhcNMzAwMTI2MDg1NTM5WjB0MQswCQYD
+        VQQGEwJVSzESMBAGA1UECAwJRWRpbmJ1cmdoMRIwEAYDVQQHDAlFZGluYnVyZ2gx
+        FDASBgNVBAoMC0h1bW1pbmdiaXJkMQswCQYDVQQLDAJDQTEaMBgGA1UEAwwRaHVt
+        bWluZ2JpcmQuY29kZXMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDI
+        uzaSit8quh4TvdVPAT0QqH6gYluhsGgVjU+w55E+Yx698Os44IE5pudYiI/ufo2a
+        Ttc14uNqx15/irz6xWHYlPrAoBaH6Q14gs4Zw7ZPh1ngx8/JqzEwJ523a+CPCc73
+        Q9VdwjfN09C9DpkRpym6Kuoo3+h9/StgTmf1izf5fyNKtr1sWlRAps1H1AZpFP0B
+        K/qxCXC/oOfRzjeaQ+vw/vdEA4w998ePX0CaCkDOa/aQKZEFsjJ5w3xEhRipgzPw
+        6pMdNhvrL/MzSwJvdt9Y2EjXzhlqj6H+JU8tCseUf8u1ij0Mv6ux+oBCBmRUs2vm
+        CROEulZKLPAubjGUqi89AgMBAAEwDQYJKoZIhvcNAQELBQADggEBALkJRZaH6GtK
+        fyFP3PnTdu319XShP6feBz1v0XlTGSJYA+ufE8fruoJoB+a/AonB0BqNnt5UUBL3
+        fz3z3GEcEHiu9h83bq7vRnKYTyflqKn7YMtQegRMROLFmtPyPOvZTWt0OCKR2OwP
+        OFAdj8yblVy/rYetoOBGjvX2H9UuAn9w+3fDbWExPD4BEyeEoZnMh9xUgXau8GMu
+        bhQmaGE4lDGL8XU6a2M+XkI+YdwKQs+HviT2Cmv3QwCfBZuMnOD4U4+tcnYlz3q2
+        O67quuvn46uQFcgxaZwuzQ2vVBzSWSj5JA2GDej4UQipGFLkoLtXdckiJI0LFkHr
+        jGFTl9ts7yg=
+        -----END CERTIFICATE-----
+        """
+        let base: [String: Any] = [
+            "credentialPublicKeys": [],
+            "servicePublicKeys": [],
+            "authorityDestinations": [],
+            "registrationDestinations": [],
+            "credentialKeyPLC": [
+                "origin": "http://plc:2582",
+                "laboratory": true,
+                "allowlistedHost": "plc",
+            ],
+            "additionalTrustRootsPEM": testCAPEM,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: base, options: [.sortedKeys])
+
+        XCTAssertThrowsError(
+            try ServeNotificationRuntime.load(
+                from: data,
+                continuityStore: TestPLCCredentialKeyContinuityStore(),
+                allowEmptyPLCAllowlist: false
+            )
+        )
+
+        let runtime = try ServeNotificationRuntime.load(
+            from: data,
+            continuityStore: TestPLCCredentialKeyContinuityStore(),
+            allowEmptyPLCAllowlist: true
+        )
+        XCTAssertNil(runtime.remoteCredentialPublicKeys)
+        XCTAssertEqual(runtime.plcConfiguration?.origin.absoluteString, "http://plc:2582")
+        XCTAssertEqual(
+            runtime.peerPinnedTransportConfiguration.additionalTrustRootsPEM,
+            Data(testCAPEM.utf8)
+        )
+    }
+
     func testLocalRuntimeCanEnableManagingAppAndNotificationCapabilitiesWithoutPinnedFile() async throws {
         let fixture = try await Fixture.make(localDID: localDID)
         defer { fixture.cleanup() }

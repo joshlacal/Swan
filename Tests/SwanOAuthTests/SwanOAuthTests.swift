@@ -1522,6 +1522,51 @@ final class SwanOAuthTests: XCTestCase {
         XCTAssertThrowsError(try OAuthClientMetadata.localhostDevelopmentMetadata(
             clientID: URL(string: "https://localhost/metadata")!
         ))
+
+        let searchParamsID = URL(
+            string: "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcb&scope=atproto+transition%3Ageneric+space%3A*%3Fauthority%3D*%26collection%3D*"
+        )!
+        let searchParamsMeta = try OAuthClientMetadata.localhostDevelopmentMetadata(clientID: searchParamsID)
+        XCTAssertEqual(
+            searchParamsMeta.scopes,
+            ["atproto", "transition:generic", "space:*?authority=*&collection=*"]
+        )
+        XCTAssertEqual(searchParamsMeta.redirectURIs, [URL(string: "http://127.0.0.1:4321/cb")!])
+
+        let percent20ID = URL(
+            string: "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcb&scope=atproto%20transition%3Ageneric"
+        )!
+        let percent20Meta = try OAuthClientMetadata.localhostDevelopmentMetadata(clientID: percent20ID)
+        XCTAssertEqual(percent20Meta.scopes, ["atproto", "transition:generic"])
+
+        let multiRedirectID = URL(
+            string: "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%3A1111%2Fa&redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A2222%2Fb&scope=atproto+transition%3Ageneric"
+        )!
+        let multiRedirectMeta = try OAuthClientMetadata.localhostDevelopmentMetadata(clientID: multiRedirectID)
+        XCTAssertEqual(multiRedirectMeta.redirectURIs.count, 2)
+        XCTAssertEqual(multiRedirectMeta.scopes, ["atproto", "transition:generic"])
+
+        let encodedPlusID = URL(
+            string: "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcb&scope=atproto%2Bplus"
+        )!
+        let encodedPlusMeta = try OAuthClientMetadata.localhostDevelopmentMetadata(clientID: encodedPlusID)
+        XCTAssertEqual(encodedPlusMeta.scopes, ["atproto+plus"])
+
+        for malformed in [
+            "http://localhost?scope=atproto&redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcb&",
+            "http://localhost?&scope=atproto",
+            "http://localhost?scope=atproto&&redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcb",
+            "http://localhost?scope=atproto&scope=transition%3Ageneric",
+            "http://localhost?scope=atproto&unknown=1",
+            "http://localhost?redirect_uri",
+            "http://localhost?scope=atproto%C3%28",
+            "http://localhost?scope=atproto%00",
+        ] {
+            XCTAssertThrowsError(
+                try OAuthClientMetadata.localhostDevelopmentMetadata(clientID: URL(string: malformed)!),
+                "expected malformed rejection for \(malformed)"
+            )
+        }
     }
 
     func testStrictJSONRejectsHostileNestingBeforeRecursiveDescent() throws {

@@ -69,6 +69,20 @@ public protocol SpaceCredentialPublicKeyResolver: Sendable {
         for issuer: String,
         keyID: String
     ) async throws -> PermissionedDataJWTVerificationKey?
+
+    func refreshedPublicKey(
+        for issuer: String,
+        keyID: String
+    ) async throws -> PermissionedDataJWTVerificationKey?
+}
+
+public extension SpaceCredentialPublicKeyResolver {
+    func refreshedPublicKey(
+        for issuer: String,
+        keyID: String
+    ) async throws -> PermissionedDataJWTVerificationKey? {
+        nil
+    }
 }
 
 /// The narrow signing boundary used by authority credential issuance. Its
@@ -206,6 +220,20 @@ public protocol SpaceDelegationPublicKeyResolver: Sendable {
         for issuer: String,
         keyID: String
     ) async throws -> PermissionedDataJWTVerificationKey?
+
+    func refreshedPublicKey(
+        for issuer: String,
+        keyID: String
+    ) async throws -> PermissionedDataJWTVerificationKey?
+}
+
+public extension SpaceDelegationPublicKeyResolver {
+    func refreshedPublicKey(
+        for issuer: String,
+        keyID: String
+    ) async throws -> PermissionedDataJWTVerificationKey? {
+        nil
+    }
 }
 
 /// A delegation whose compact JWT signature, issuer, audience, space,
@@ -970,14 +998,41 @@ public struct DurableSpaceDelegationVerifier: SpaceDelegationAuthorizationVerifi
             // pin, or disabled resolver to a remote bearer-token sender.
             throw SwanError.unavailable("delegation verification key is unavailable")
         }
-        let claims = try PermissionedDataJWT.verifyDelegationToken(
-            token,
-            publicKey: publicKey,
-            audience: expectedAudience,
-            expectedSpace: expectedSpace,
-            now: now,
-            clockSkew: configuration.clockSkew
-        )
+        let claims: PermissionedDataJWT.DelegationClaims
+        do {
+            claims = try PermissionedDataJWT.verifyDelegationToken(
+                token,
+                publicKey: publicKey,
+                audience: expectedAudience,
+                expectedSpace: expectedSpace,
+                now: now,
+                clockSkew: configuration.clockSkew
+            )
+        } catch {
+            let refreshedKey: PermissionedDataJWTVerificationKey?
+            do {
+                refreshedKey = try await publicKeys.refreshedPublicKey(
+                    for: inspection.claims.iss,
+                    keyID: inspection.header.kid ?? ""
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                refreshedKey = nil
+            }
+            guard let refreshedKey,
+                  refreshedKey.deterministicIdentity != publicKey.deterministicIdentity else {
+                throw error
+            }
+            claims = try PermissionedDataJWT.verifyDelegationToken(
+                token,
+                publicKey: refreshedKey,
+                audience: expectedAudience,
+                expectedSpace: expectedSpace,
+                now: now,
+                clockSkew: configuration.clockSkew
+            )
+        }
         return VerifiedSpaceDelegation(
             authorization: .spaceDelegation(subject: claims.iss, space: expectedSpace),
             issuer: claims.iss,
@@ -1062,13 +1117,39 @@ public struct DurableSpaceCredentialVerifier: SpaceCredentialAuthorizationVerifi
                 "space credential verification key is unavailable"
             )
         }
-        let claims = try PermissionedDataJWT.verifySpaceCredential(
-            token,
-            publicKey: publicKey,
-            expectedSpace: expectedSpace,
-            now: now,
-            clockSkew: configuration.clockSkew
-        )
+        let claims: PermissionedDataJWT.SpaceCredentialClaims
+        do {
+            claims = try PermissionedDataJWT.verifySpaceCredential(
+                token,
+                publicKey: publicKey,
+                expectedSpace: expectedSpace,
+                now: now,
+                clockSkew: configuration.clockSkew
+            )
+        } catch {
+            let refreshedKey: PermissionedDataJWTVerificationKey?
+            do {
+                refreshedKey = try await publicKeys.refreshedPublicKey(
+                    for: inspection.claims.iss,
+                    keyID: inspection.header.kid ?? ""
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                refreshedKey = nil
+            }
+            guard let refreshedKey,
+                  refreshedKey.deterministicIdentity != publicKey.deterministicIdentity else {
+                throw error
+            }
+            claims = try PermissionedDataJWT.verifySpaceCredential(
+                token,
+                publicKey: refreshedKey,
+                expectedSpace: expectedSpace,
+                now: now,
+                clockSkew: configuration.clockSkew
+            )
+        }
         return .spaceCredential(
             SpaceGrant(
                 subject: claims.iss,

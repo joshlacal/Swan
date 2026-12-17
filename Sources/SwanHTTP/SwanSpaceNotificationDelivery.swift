@@ -340,23 +340,28 @@ public struct HTTPPermissionedSpaceOutboxTransport: PermissionedSpaceOutboxTrans
     private let serviceAuthentication: any SpaceServiceAuthenticationIssuer
     private let poster: OAuthBoundedJSONPoster
     private let localAccounts: (any AccountControlStore)?
+    private let localAuthoritySink: (@Sendable (AuthorizedSpaceWriteNotification) async throws -> Bool)?
 
     /// `localAccounts` is this host's own account directory. With it, a
     /// write whose space authority is the writing account itself, active on
     /// this host, is completed without a network call once its own database
-    /// shows the authority state already committed. `nil` sends everything.
+    /// shows the authority state already committed. When `localAuthoritySink`
+    /// is also provided, a cross-account write to another active account hosted
+    /// on this same server is delivered in-process without an outbound HTTP call.
     public init(
         destinations: any SwanSpaceAuthorityNotificationDestinationResolving,
         announcements: SQLiteSpaceWriteAnnouncementSource,
         serviceAuthentication: any SpaceServiceAuthenticationIssuer,
         poster: OAuthBoundedJSONPoster,
-        localAccounts: (any AccountControlStore)? = nil
+        localAccounts: (any AccountControlStore)? = nil,
+        localAuthoritySink: (@Sendable (AuthorizedSpaceWriteNotification) async throws -> Bool)? = nil
     ) {
         self.destinations = destinations
         self.announcements = announcements
         self.serviceAuthentication = serviceAuthentication
         self.poster = poster
         self.localAccounts = localAccounts
+        self.localAuthoritySink = localAuthoritySink
     }
 
     public func deliver(_ notification: PermissionedSpaceOutboxNotification) async throws {
@@ -374,6 +379,32 @@ public struct HTTPPermissionedSpaceOutboxTransport: PermissionedSpaceOutboxTrans
                .status.authorizesAccount == true,
            try await announcements.isSequencedByLocalAuthority(notification) {
             return
+        }
+        if let localAuthoritySink,
+           let localAccounts,
+           notification.space.authority != notification.author,
+           try await localAccounts.account(did: notification.space.authority)?
+               .status.authorizesAccount == true {
+            let announcement = try await announcements.currentAnnouncement(for: notification)
+            let reqDigest = SpaceNotificationRequestDigest.write(
+                space: announcement.space,
+                repository: announcement.repository,
+                wireRevision: announcement.wireRevision,
+                commitment: announcement.commitment
+            )
+            let localWrite = AuthorizedSpaceWriteNotification(
+                eventID: UUID().uuidString.lowercased(),
+                space: announcement.space,
+                repository: announcement.repository,
+                wireRevision: announcement.wireRevision,
+                commitment: announcement.commitment,
+                issuer: announcement.repository,
+                audience: announcement.space.authority,
+                requestBodyDigest: reqDigest
+            )
+            if try await localAuthoritySink(localWrite) {
+                return
+            }
         }
         guard let destination = try await destinations.destination(
             forAuthority: notification.space.authority

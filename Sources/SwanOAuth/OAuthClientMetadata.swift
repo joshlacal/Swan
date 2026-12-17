@@ -262,8 +262,10 @@ public struct OAuthClientMetadata: Codable, Sendable, Equatable {
         guard isExactLocalhostDevelopmentClientID(clientID) else {
             throw SwanError.malformed("invalid localhost development client_id")
         }
-        let components = URLComponents(url: clientID, resolvingAgainstBaseURL: false)
-        let items = components?.queryItems ?? []
+        guard let components = URLComponents(url: clientID, resolvingAgainstBaseURL: false) else {
+            throw SwanError.malformed("invalid localhost development client_id")
+        }
+        let items = try parseLocalhostQueryItems(components.percentEncodedQuery)
         let permitted = Set(["redirect_uri", "scope"])
         guard items.allSatisfy({ permitted.contains($0.name) }),
               items.filter({ $0.name == "scope" }).count <= 1 else {
@@ -547,5 +549,74 @@ public struct OAuthClientMetadata: Codable, Sendable, Equatable {
                 right.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) &&
             left.percentEncodedPath == right.percentEncodedPath &&
             left.percentEncodedQuery == right.percentEncodedQuery
+    }
+
+    /// Parses `http://localhost?...` query parameters with WHATWG
+    /// `application/x-www-form-urlencoded` rules (`+` -> space, `%XX` -> byte),
+    /// matching `URLSearchParams` clients while preserving `%2B` as literal `+`.
+    private static func parseLocalhostQueryItems(
+        _ percentEncodedQuery: String?
+    ) throws -> [(name: String, value: String?)] {
+        guard let percentEncodedQuery, !percentEncodedQuery.isEmpty else {
+            return []
+        }
+        let bytes = Array(percentEncodedQuery.utf8)
+        var items: [(name: String, value: String?)] = []
+        var start = 0
+        for index in 0 ... bytes.count where index == bytes.count || bytes[index] == UInt8(ascii: "&") {
+            guard index > start else {
+                throw SwanError.malformed("invalid localhost development client_id query")
+            }
+            let component = bytes[start ..< index]
+            if let separator = component.firstIndex(of: UInt8(ascii: "=")) {
+                let name = try decodeFormURLEncoded(component[..<separator])
+                let value = try decodeFormURLEncoded(component[component.index(after: separator)...])
+                items.append((name: name, value: value))
+            } else {
+                let name = try decodeFormURLEncoded(component)
+                items.append((name: name, value: nil))
+            }
+            start = index + 1
+        }
+        return items
+    }
+
+    private static func decodeFormURLEncoded(_ encoded: some Collection<UInt8>) throws -> String {
+        var output: [UInt8] = []
+        output.reserveCapacity(encoded.count)
+        var iterator = encoded.makeIterator()
+        while let byte = iterator.next() {
+            switch byte {
+            case UInt8(ascii: "+"):
+                output.append(UInt8(ascii: " "))
+            case UInt8(ascii: "%"):
+                guard let high = iterator.next(), let low = iterator.next(),
+                      let highNibble = hexNibble(high), let lowNibble = hexNibble(low) else {
+                    throw SwanError.malformed("invalid localhost development client_id query")
+                }
+                let decodedByte = (highNibble << 4) | lowNibble
+                if decodedByte <= 31 || decodedByte == 127 {
+                    throw SwanError.malformed("invalid localhost development client_id query")
+                }
+                output.append(decodedByte)
+            case 0 ... 31, 127:
+                throw SwanError.malformed("invalid localhost development client_id query")
+            default:
+                output.append(byte)
+            }
+        }
+        guard let string = String(bytes: output, encoding: .utf8), !string.utf8.contains(0) else {
+            throw SwanError.malformed("invalid localhost development client_id query")
+        }
+        return string
+    }
+
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case UInt8(ascii: "0") ... UInt8(ascii: "9"): byte - UInt8(ascii: "0")
+        case UInt8(ascii: "A") ... UInt8(ascii: "F"): byte - UInt8(ascii: "A") + 10
+        case UInt8(ascii: "a") ... UInt8(ascii: "f"): byte - UInt8(ascii: "a") + 10
+        default: nil
+        }
     }
 }

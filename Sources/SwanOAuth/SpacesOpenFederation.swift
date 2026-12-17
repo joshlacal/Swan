@@ -31,24 +31,28 @@ public actor SwanDIDDocumentSpaceResolver:
             documentLifetime: 60,
             negativeLifetime: 30,
             maximumCachedDocuments: 4_096,
-            maximumNewLookupsPerMinute: 120
+            maximumNewLookupsPerMinute: 120,
+            minimumRefreshInterval: 5
         )
 
         public let documentLifetime: TimeInterval
         public let negativeLifetime: TimeInterval
         public let maximumCachedDocuments: Int
         public let maximumNewLookupsPerMinute: Int
+        public let minimumRefreshInterval: TimeInterval
 
         public init(
             documentLifetime: TimeInterval,
             negativeLifetime: TimeInterval,
             maximumCachedDocuments: Int,
-            maximumNewLookupsPerMinute: Int
+            maximumNewLookupsPerMinute: Int,
+            minimumRefreshInterval: TimeInterval = 5
         ) {
             self.documentLifetime = min(max(documentLifetime, 1), 60)
             self.negativeLifetime = min(max(negativeLifetime, 1), 300)
             self.maximumCachedDocuments = max(maximumCachedDocuments, 1)
             self.maximumNewLookupsPerMinute = max(maximumNewLookupsPerMinute, 1)
+            self.minimumRefreshInterval = max(minimumRefreshInterval, 0)
         }
     }
 
@@ -86,6 +90,7 @@ public actor SwanDIDDocumentSpaceResolver:
     private let limits: Limits
     private let clock: @Sendable () -> Date
     private var cache: [String: CacheEntry] = [:]
+    private var lastForcedRefresh: [String: Date] = [:]
     private var lookupWindowStart: Date?
     private var lookupsInWindow = 0
 
@@ -107,9 +112,24 @@ public actor SwanDIDDocumentSpaceResolver:
         for issuer: String,
         keyID: String
     ) async throws -> PermissionedDataJWTVerificationKey? {
+        try await resolvePublicKey(for: issuer, keyID: keyID, forceRefresh: false)
+    }
+
+    public func refreshedPublicKey(
+        for issuer: String,
+        keyID: String
+    ) async throws -> PermissionedDataJWTVerificationKey? {
+        try await resolvePublicKey(for: issuer, keyID: keyID, forceRefresh: true)
+    }
+
+    private func resolvePublicKey(
+        for issuer: String,
+        keyID: String,
+        forceRefresh: Bool
+    ) async throws -> PermissionedDataJWTVerificationKey? {
         guard keyID == "#atproto" else { return nil }
         let fragments = ["atproto"]
-        guard let document = try await document(for: issuer) else { return nil }
+        guard let document = try await document(for: issuer, forceRefresh: forceRefresh) else { return nil }
         for fragment in fragments {
             if let key = try Self.verificationKey(in: document, did: issuer, fragment: fragment) {
                 return key
@@ -122,7 +142,13 @@ public actor SwanDIDDocumentSpaceResolver:
     /// the form `did#service` is resolved by its DID.
     public func publicKey(for issuer: String) async throws -> PermissionedDataJWTVerificationKey? {
         let did = serviceIssuerDID(issuer) ?? issuer
-        guard let document = try await document(for: did) else { return nil }
+        guard let document = try await document(for: did, forceRefresh: false) else { return nil }
+        return try Self.verificationKey(in: document, did: did, fragment: "atproto")
+    }
+
+    public func refreshedPublicKey(for issuer: String) async throws -> PermissionedDataJWTVerificationKey? {
+        let did = serviceIssuerDID(issuer) ?? issuer
+        guard let document = try await document(for: did, forceRefresh: true) else { return nil }
         return try Self.verificationKey(in: document, did: did, fragment: "atproto")
     }
 
@@ -154,19 +180,41 @@ public actor SwanDIDDocumentSpaceResolver:
 
     // MARK: Documents
 
-    private func document(for did: String) async throws -> Document? {
+    private func document(for did: String, forceRefresh: Bool = false) async throws -> Document? {
         guard did.hasPrefix("did:plc:") || did.hasPrefix("did:web:"),
               (try? AccountIdentifiers.validateDID(did)) != nil else {
             return nil
         }
         let now = clock()
-        if let entry = cache[did], entry.expiresAt > now {
+        if forceRefresh {
+            if let last = lastForcedRefresh[did],
+               now.timeIntervalSince(last) < limits.minimumRefreshInterval {
+                if let entry = cache[did], entry.expiresAt > now {
+                    guard let document = entry.document else {
+                        throw SwanError.unavailable("DID document is temporarily unavailable")
+                    }
+                    return document
+                }
+                return nil
+            }
+            if lastForcedRefresh.count >= limits.maximumCachedDocuments {
+                let cutoff = now.addingTimeInterval(-limits.minimumRefreshInterval)
+                lastForcedRefresh = lastForcedRefresh.filter { $0.value > cutoff }
+                if lastForcedRefresh.count >= limits.maximumCachedDocuments,
+                   let victim = lastForcedRefresh.min(by: { $0.value < $1.value })?.key {
+                    lastForcedRefresh.removeValue(forKey: victim)
+                }
+            }
+            lastForcedRefresh[did] = now
+            cache.removeValue(forKey: did)
+        } else if let entry = cache[did], entry.expiresAt > now {
             guard let document = entry.document else {
                 throw SwanError.unavailable("DID document is temporarily unavailable")
             }
             return document
+        } else {
+            cache.removeValue(forKey: did)
         }
-        cache.removeValue(forKey: did)
         try admitLookup(now: now)
         let fetched: Document?
         do {
@@ -271,8 +319,11 @@ public actor SwanDIDDocumentSpaceResolver:
     }
 }
 
-/// Consults `primary`, then `fallback` only when `primary` has no answer.
-/// A thrown error from `primary` is terminal (it never falls through).
+/// Consults `primary`, then `fallback` when `primary` has no answer.
+/// Authoritative local negatives (`SpaceCredentialPublicKeyResolutionError`,
+/// pin conflicts (`SwanError.malformed`), and `CancellationError`) remain
+/// terminal, while remote PLC availability errors (`SwanError.unavailable`)
+/// fall through to open-federation DID document resolution.
 public struct FallbackSpaceCredentialPublicKeyResolver: SpaceCredentialPublicKeyResolver {
     private let primary: (any SpaceCredentialPublicKeyResolver)?
     private let fallback: any SpaceCredentialPublicKeyResolver
@@ -283,8 +334,37 @@ public struct FallbackSpaceCredentialPublicKeyResolver: SpaceCredentialPublicKey
     }
 
     public func publicKey(for issuer: String, keyID: String) async throws -> PermissionedDataJWTVerificationKey? {
-        if let key = try await primary?.publicKey(for: issuer, keyID: keyID) { return key }
+        if let primary {
+            do {
+                if let key = try await primary.publicKey(for: issuer, keyID: keyID) { return key }
+            } catch let error as SpaceCredentialPublicKeyResolutionError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch SwanError.unavailable {
+                // Remote PLC lookup unavailable (e.g. issuer outside PLC allowlist or directory unavailable):
+                // allow open-federation fallback.
+            } catch {
+                throw error
+            }
+        }
         return try await fallback.publicKey(for: issuer, keyID: keyID)
+    }
+
+    public func refreshedPublicKey(for issuer: String, keyID: String) async throws -> PermissionedDataJWTVerificationKey? {
+        if let primary {
+            do {
+                if let key = try await primary.refreshedPublicKey(for: issuer, keyID: keyID) { return key }
+            } catch let error as SpaceCredentialPublicKeyResolutionError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch SwanError.unavailable {
+            } catch {
+                throw error
+            }
+        }
+        return try await fallback.refreshedPublicKey(for: issuer, keyID: keyID)
     }
 }
 
@@ -299,12 +379,41 @@ public struct FallbackSpaceDelegationPublicKeyResolver: SpaceDelegationPublicKey
     }
 
     public func publicKey(for issuer: String, keyID: String) async throws -> PermissionedDataJWTVerificationKey? {
-        if let key = try await primary?.publicKey(for: issuer, keyID: keyID) { return key }
+        if let primary {
+            do {
+                if let key = try await primary.publicKey(for: issuer, keyID: keyID) { return key }
+            } catch let error as SpaceDelegationPublicKeyResolutionError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch SwanError.unavailable {
+            } catch {
+                throw error
+            }
+        }
         return try await fallback.publicKey(for: issuer, keyID: keyID)
+    }
+
+    public func refreshedPublicKey(for issuer: String, keyID: String) async throws -> PermissionedDataJWTVerificationKey? {
+        if let primary {
+            do {
+                if let key = try await primary.refreshedPublicKey(for: issuer, keyID: keyID) { return key }
+            } catch let error as SpaceDelegationPublicKeyResolutionError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch SwanError.unavailable {
+            } catch {
+                throw error
+            }
+        }
+        return try await fallback.refreshedPublicKey(for: issuer, keyID: keyID)
     }
 }
 
 /// Service-JWT counterpart of ``FallbackSpaceCredentialPublicKeyResolver``.
+/// Any error from `primary` stays terminal because local service-key
+/// resolution throws `SwanError.unavailable` for revoked managed accounts.
 public struct FallbackSpaceServicePublicKeyResolver: SpaceServicePublicKeyResolver {
     private let primary: any SpaceServicePublicKeyResolver
     private let fallback: any SpaceServicePublicKeyResolver
@@ -317,5 +426,10 @@ public struct FallbackSpaceServicePublicKeyResolver: SpaceServicePublicKeyResolv
     public func publicKey(for issuer: String) async throws -> PermissionedDataJWTVerificationKey? {
         if let key = try await primary.publicKey(for: issuer) { return key }
         return try await fallback.publicKey(for: issuer)
+    }
+
+    public func refreshedPublicKey(for issuer: String) async throws -> PermissionedDataJWTVerificationKey? {
+        if let key = try await primary.refreshedPublicKey(for: issuer) { return key }
+        return try await fallback.refreshedPublicKey(for: issuer)
     }
 }

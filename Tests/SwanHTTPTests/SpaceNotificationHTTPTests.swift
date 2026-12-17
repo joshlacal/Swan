@@ -196,6 +196,149 @@ final class SpaceNotificationHTTPTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testOutboxDeliversCrossAccountSameHostWriteInProcessWithoutHTTP() async throws {
+        let authorityDID = "did:plc:abcdefghijklmnopqrstuvwx"
+        let bobDID = "did:plc:bcdefghijklmnopqrstuvwxy"
+        let foreignDID = "did:plc:cdefghijklmnopqrstuvwxyz"
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "SwanCrossAccountLocalOutbox-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let control = try await SQLiteControlDatabase(dataDirectory: root)
+        let accountsDir: SQLitePreMigratedAccountDirectory
+        do {
+            for (did, handle) in [
+                (authorityDID, "alice.example.com"),
+                (bobDID, "bob.example.com"),
+            ] {
+                _ = try await control.createAccount(try AccountControlRegistration(
+                    did: did,
+                    canonicalHandle: handle,
+                    passwordVerifier: "$argon2id$v=19$m=65536,t=2,p=1$abcdefghijklmnopqrstuv$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+                    signingKey: AccountControlKeyReference(purpose: .signing, generation: 1),
+                    rotationKey: AccountControlKeyReference(purpose: .rotation, generation: 1),
+                    publicGenesisCommitCID: nil,
+                    createdAt: Date(timeIntervalSince1970: 1_750_000_000)
+                ))
+                let accountDB = try await SQLiteAccountDatabase(dataDirectory: root, did: did)
+                try await accountDB.close()
+            }
+            accountsDir = try await SQLitePreMigratedAccountDirectory.bootstrap(
+                dataDirectory: root,
+                controlStore: control,
+                publicIdentityVerifier: nil
+            )
+        } catch {
+            try? await control.close()
+            throw error
+        }
+
+        do {
+            let space = try SpaceURI(
+                authority: authorityDID,
+                spaceType: "app.bsky.bookmarks",
+                skey: "cross-account-local"
+            )
+            try await accountsDir.createSimpleSpace(
+                space,
+                configuration: SimpleSpaceConfiguration(
+                    policy: .member(try MemberSpacePolicy(publicRead: true, publicWrite: true))
+                ),
+                authorization: .accountOAuthForTesting(subject: authorityDID, scopes: ["atproto"])
+            )
+
+            let recoveryDatabases = try await accountsDir.notificationRecoveryDatabases()
+            XCTAssertEqual(recoveryDatabases.count, 2)
+            // `notificationRecoveryDatabases()` is sorted by DID: authorityDID ("...a...") then bobDID ("...b...").
+            let bobDB = recoveryDatabases[1]
+            let recordURI = try SpaceRecordURI(
+                space: space, author: bobDID, collection: "app.bsky.feed.post", rkey: "bob-post"
+            )
+            let value = Data([0xA1, 0x61, 0x61, 0x01])
+            let bobRev = try TID(tidString: "2222222222222")
+            let applied = try await bobDB.apply(
+                space: space, author: bobDID, expectedRevision: 0, requestID: UUID(),
+                wireRevision: bobRev,
+                writes: [.put(uri: recordURI, value: value, cid: CID.fromDAGCBOR(value).string)]
+            )
+
+            let posts = RecordingPostTransport(responseStatuses: [200])
+            let worker = PermissionedSpaceOutboxDeliveryWorker(
+                database: bobDB,
+                transport: HTTPPermissionedSpaceOutboxTransport(
+                    destinations: try StaticSwanSpaceNotificationDestinations(
+                        authorityDestinations: [
+                            foreignDID: try SwanSpaceNotificationDestination(
+                                endpoint: try XCTUnwrap(URL(string: "https://foreign.example")),
+                                audience: "\(foreignDID)#atproto_pds"
+                            ),
+                        ]
+                    ),
+                    announcements: SQLiteSpaceWriteAnnouncementSource(database: bobDB),
+                    serviceAuthentication: SigningNotificationServiceIssuer(),
+                    poster: OAuthBoundedJSONPoster(
+                        policy: try OAuthRemoteFetchPolicy(maximumBodyBytes: 4_096, timeout: 2),
+                        resolver: FixedHostnameResolver(
+                            answer: try XCTUnwrap(OAuthIPAddress(literal: "93.184.216.34"))
+                        ),
+                        transport: posts
+                    ),
+                    localAccounts: control,
+                    localAuthoritySink: { writeNotification in
+                        try await accountsDir.receiveSpaceWriteNotification(writeNotification)
+                        return true
+                    }
+                ),
+                configuration: try .init(initialFailureBackoff: 1, maximumFailureBackoff: 1)
+            )
+            let delivered = try await worker.deliverNext(now: Date())
+            XCTAssertEqual(delivered, .delivered(eventID: applied.outbox.id))
+            let httpPosts = await posts.posts()
+            XCTAssertTrue(httpPosts.isEmpty, "same-host cross-account write should deliver in-process")
+
+            let writers = try await accountsDir.listSpaceWriters(
+                space: space,
+                limit: 100,
+                cursor: nil,
+                authorization: .spaceCredential(
+                    SpaceGrant(
+                        subject: authorityDID,
+                        space: space,
+                        permissions: [.read],
+                        expiresAt: Date().addingTimeInterval(60)
+                    )
+                )
+            )
+            XCTAssertTrue(writers.contains { $0.repository == bobDID && $0.wireRevision == bobRev.toString() })
+
+            // Foreign authority still posts over HTTP.
+            let foreignSpace = try SpaceURI(
+                authority: foreignDID,
+                spaceType: "app.bsky.bookmarks",
+                skey: "foreign-cross"
+            )
+            let foreignURI = try SpaceRecordURI(
+                space: foreignSpace, author: bobDID, collection: "app.bsky.feed.post", rkey: "f1"
+            )
+            let foreignCommit = try await bobDB.apply(
+                space: foreignSpace, author: bobDID, expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222223"),
+                writes: [.put(uri: foreignURI, value: value, cid: CID.fromDAGCBOR(value).string)]
+            )
+            let foreignDelivered = try await worker.deliverNext(now: Date())
+            XCTAssertEqual(foreignDelivered, .delivered(eventID: foreignCommit.outbox.id))
+            let postsAfterForeign = await posts.posts()
+            XCTAssertEqual(postsAfterForeign.count, 1)
+
+            try await accountsDir.close()
+            try await control.close()
+        } catch {
+            try? await accountsDir.close()
+            try? await control.close()
+            throw error
+        }
+    }
+
     func testNotificationRecoveryServiceDrainsCommittedWriterAndSyncQueues() async throws {
         let fixture = try NotificationRecoveryFixture()
         let database = try await fixture.open()
