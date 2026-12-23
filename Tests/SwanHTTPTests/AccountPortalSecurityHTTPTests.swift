@@ -857,6 +857,163 @@ final class AccountPortalSecurityHTTPTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotNil(family2, "unrevoked family should remain active")
     }
 
+    /// Revoking a connected app is a sensitive account operation. A step-up
+    /// that happened once, long ago, must not authorize it for the life of the
+    /// session: like every other sensitive portal action it needs one inside
+    /// the `StepUpPolicy` window (600 seconds).
+    func testConnectedAppDeleteRouteRefusesAStaleStepUp() async throws {
+        let outcome = try await revokeConnectedApp(
+            steppedUpSecondsAgo: 601,
+            activeSecondFactor: false
+        )
+        XCTAssertEqual(outcome.status, .forbidden)
+        XCTAssertTrue(outcome.grantStillLive, "a stale step-up must not revoke the grant")
+    }
+
+    /// One second inside the window, the same request is allowed. Together
+    /// with the test above this pins the boundary to the policy's 600 seconds.
+    func testConnectedAppDeleteRouteAcceptsAStepUpInsideTheWindow() async throws {
+        let outcome = try await revokeConnectedApp(
+            steppedUpSecondsAgo: 590,
+            activeSecondFactor: false
+        )
+        XCTAssertEqual(outcome.status, .ok)
+        XCTAssertFalse(outcome.grantStillLive)
+    }
+
+    /// With a second factor enrolled, a password-only step-up is not enough,
+    /// however fresh: the policy asks for the second factor, as it does for
+    /// session revocation.
+    func testConnectedAppDeleteRouteRequiresTheSecondFactorWhenOneIsActive() async throws {
+        let outcome = try await revokeConnectedApp(
+            steppedUpSecondsAgo: 0,
+            activeSecondFactor: true
+        )
+        XCTAssertEqual(outcome.status, .forbidden)
+        XCTAssertTrue(outcome.grantStillLive, "a password step-up must not revoke the grant when MFA is active")
+    }
+
+    /// Drives `DELETE /account/api/connected-apps/<id>` against the durable
+    /// control database with a management session that was issued, already
+    /// password-stepped-up, `steppedUpSecondsAgo` before the request.
+    ///
+    /// The durable store reads the time of a step-up back from the session
+    /// row, so the session itself is issued in the past rather than only its
+    /// strength. Its 12-hour idle lifetime keeps it live throughout.
+    private func revokeConnectedApp(
+        steppedUpSecondsAgo: TimeInterval,
+        activeSecondFactor: Bool
+    ) async throws -> (status: HTTPResponse.Status, grantStillLive: Bool) {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "AccountPortalSecurityHTTPTests-connapp-stepup-" + UUID().uuidString)
+        let database = try await SQLiteControlDatabase(dataDirectory: root)
+        defer {
+            Task {
+                try? await database.close()
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+        let did = "did:plc:abcdefghijklmnopqrstuvwx"
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        _ = try await database.createAccount(
+            try AccountControlRegistration(
+                did: did,
+                canonicalHandle: "connapp.example.com",
+                passwordVerifier: "$argon2id$v=19$m=65536,t=2,p=1$initialsalt$initial-precomputed-verifier",
+                signingKey: try .init(purpose: .signing, generation: 1),
+                rotationKey: try .init(purpose: .rotation, generation: 1),
+                createdAt: now.addingTimeInterval(-3_600)
+            )
+        )
+        if activeSecondFactor {
+            try await database.saveFactor(
+                try AuthenticationFactorMetadata(
+                    id: "factor-connapp",
+                    accountDID: did,
+                    kind: .totp,
+                    label: "Authenticator",
+                    lookupDigest: Data(repeating: 1, count: 32),
+                    createdAt: now.addingTimeInterval(-1_800)
+                ),
+                now: now.addingTimeInterval(-1_800)
+            )
+        }
+        let familyID = UUID()
+        let refreshDigest = Data(repeating: 0xC2, count: 32)
+        let binding = try OAuthClientBinding(
+            issuer: "https://issuer.example",
+            clientID: "https://app1.example/client.json",
+            redirectURI: "https://app1.example/callback",
+            scopes: ["atproto"],
+            dpopJKT: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+            confidentialClientKey: nil,
+            refreshTokenAllowed: true
+        )
+        try await database.issueTokenPair(
+            family: OAuthTokenFamily(familyID: familyID, subject: did, binding: binding, expiresAt: now.addingTimeInterval(14 * 86_400), createdAt: now),
+            tokens: OAuthIssuedTokenDigests(familyID: familyID, accessTokenDigest: Data(repeating: 0xC1, count: 32), refreshTokenDigest: refreshDigest, accessExpiresAt: now.addingTimeInterval(300), refreshExpiresAt: now.addingTimeInterval(14 * 86_400)),
+            now: now
+        )
+        let sessions = SwanManagementSessionRuntime(
+            store: database,
+            preAuthStore: database,
+            csrfStore: database,
+            preAuthSessionCoordinator: database
+        )
+        let steppedUpAt = now.addingTimeInterval(-steppedUpSecondsAgo)
+        let issued = try await sessions.issue(
+            accountDID: did,
+            strength: .stepUpPassword(verifiedAt: steppedUpAt),
+            now: steppedUpAt
+        )
+        let stored = try await sessions.authenticate(sessionValue: issued.sessionValue, now: now)
+        XCTAssertEqual(stored.strength, .stepUpPassword(verifiedAt: steppedUpAt))
+        let storedAccount = try await database.account(did: did)
+        let account = try XCTUnwrap(storedAccount)
+        let service = SwanAccountPortalService(
+            accountDirectory: FixedPortalAccountDirectory(account: account),
+            factors: database,
+            oauth: SwanAccountPortalOAuthProjectionProduction(store: database),
+            stepUpReceiptConsumer: SwanAccountPortalDurableStepUpReceiptConsumer(store: database),
+            sessions: sessions
+        )
+        let buildDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appending(path: "portal-assets-conn-stepup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: buildDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Data("<!doctype html><title>Swan</title>".utf8).write(to: buildDirectory.appending(path: "index.html"))
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: buildDirectory)
+        }
+        let configuration = try SwanAccountPortalConfiguration(
+            publicOrigin: URL(string: "https://accounts.example")!,
+            staticDirectory: buildDirectory
+        )
+        let portal = SwanAccountPortalHTTP(configuration: configuration, sessions: sessions, service: service)
+        let router = Router(context: SwanHTTPRequestContext.self)
+        portal.register(on: router)
+        let app = Application(router: router)
+
+        let status = try await app.test(.router) { client -> HTTPResponse.Status in
+            var headers = HTTPFields()
+            headers[.contentType] = "application/json"
+            headers[HTTPField.Name("Origin")!] = "https://accounts.example"
+            headers[HTTPField.Name("Sec-Fetch-Site")!] = "same-origin"
+            headers[HTTPField.Name("X-Swan-CSRF")!] = issued.csrfValue
+            headers[.cookie] = "\(SwanManagementSessionRuntime.sessionCookieName)=\(issued.sessionValue); \(SwanManagementSessionRuntime.csrfCookieName)=\(issued.csrfValue)"
+            return try await client.execute(
+                uri: "/account/api/connected-apps/\(familyID.uuidString.lowercased())",
+                method: .delete,
+                headers: headers
+            ) { response in
+                response.status
+            }
+        }
+
+        let family = try await database.tokenFamily(tokenDigest: refreshDigest, kind: .refreshToken, now: now)
+        return (status, family != nil)
+    }
+
     private func makePortalRouter(policy: SignupPolicy = .closed) throws -> Router<SwanHTTPRequestContext> {
         let router = Router(context: SwanHTTPRequestContext.self)
         try makePortal(policy: policy).register(on: router)

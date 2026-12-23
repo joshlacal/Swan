@@ -1002,12 +1002,11 @@ func registerPublicRepositoryReadEndpoints(
                 selector: target.did
             )
         }
-        var headers: HTTPFields = [
-            .contentType: safePublicBlobMIMEType(blob.mimeType),
-            .cacheControl: "no-store",
-        ]
-        headers[.contentLength] = String(blob.body.contentLength)
-        headers[HTTPField.Name("X-Content-Type-Options")!] = "nosniff"
+        let headers = swanBlobResponseHeaders(
+            cid: parameters.parsedCID,
+            storedMIMEType: blob.mimeType,
+            contentLength: blob.body.contentLength
+        )
         return Response(status: .ok, headers: headers, body: .init { writer in
             defer { streamLease.release() }
             try await blob.body.streamBody(maximumChunkBytes: 64 * 1_024) { chunk in
@@ -1194,6 +1193,9 @@ package func publicRepositoryCARHTTPResponse(
 private struct PublicBlobParameters {
     let did: String
     let cid: String
+    /// The parsed form of `cid`, proved to spell exactly the same string. The
+    /// response headers take this typed value, never the raw query text.
+    let parsedCID: CID
 }
 
 /// Strict, canonical-only parsing for `getBlob`.
@@ -1221,7 +1223,7 @@ private func publicBlobParameters(_ request: Request) throws -> PublicBlobParame
           cid.multihash.digest.count == Int(Multihash.sha256Length) else {
         throw PublicReadHandlerFailure.invalidRequest
     }
-    return PublicBlobParameters(did: rawDID, cid: rawCID)
+    return PublicBlobParameters(did: rawDID, cid: rawCID, parsedCID: cid)
 }
 
 /// What the inbound stream of an anonymous `getBlob` turned out to carry.
