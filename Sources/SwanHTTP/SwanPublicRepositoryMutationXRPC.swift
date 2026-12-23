@@ -89,7 +89,7 @@ private struct PublicMutationHandlers {
             }
             let requestedMIMEType = contentTypes.first?.split(separator: ";", maxSplits: 1).first.map(String.init)
                 ?? "application/octet-stream"
-            let mimeType = safePublicBlobMIMEType(requestedMIMEType)
+            let mimeType = safeBlobMIMEType(requestedMIMEType)
 
             // Narrow inbound-migration opt-in: allow an unrevoked full-access
             // legacy Bearer session for a `deactivated` migrating account to
@@ -931,22 +931,4 @@ private func publicMutationJSON(_ status: HTTPResponse.Status, _ value: some Enc
 
 private func publicMutationError(_ status: HTTPResponse.Status, _ code: String) -> Response {
     authenticatedGetSpaceJSON(status, ["error": code])
-}
-
-/// Shared with the public blob read route on the read surface.
-func safePublicBlobMIMEType(_ value: String?) -> String {
-    guard let value,
-          !value.isEmpty,
-          value.utf8.count <= 255,
-          value.utf8.allSatisfy({ byte in
-              (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
-                  || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
-                  || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
-                  || "!#$&^_.+-/".utf8.contains(byte)
-          }),
-          value.filter({ $0 == "/" }).count == 1,
-          !value.hasPrefix("/"), !value.hasSuffix("/") else {
-        return "application/octet-stream"
-    }
-    return value
 }

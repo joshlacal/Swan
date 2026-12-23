@@ -133,7 +133,7 @@ All mutation endpoints require authentication and enforce granular scope authori
 - **Method**: `GET`
 - **Authentication**: None
 - **Parameters**: Query parameters `did` (DID string, required), `cid` (CID string, required).
-- **Returns**: Raw content-addressed binary bytes with original MIME `Content-Type`.
+- **Returns**: Raw content-addressed binary bytes with the stored MIME `Content-Type`, sent as a download. Every response carries `Content-Disposition: attachment; filename="<cid>"`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`, the same values as the reference PDS, so a browser saves the bytes and never renders them.
 
 ---
 
@@ -501,7 +501,7 @@ Credential-authenticated `getRecord`, `getLatestCommit`, `listRepoOps` and `getR
 - **Method**: `GET`
 - **Authentication**: Space Credential or owner Account OAuth, when that capability is enabled.
 - **Parameters**: Query parameters `space` (required), `repo` (required), `cid` (required).
-- **Returns**: Private blob binary bytes.
+- **Returns**: Private blob binary bytes, with the same download headers as `com.atproto.sync.getBlob`.
 
 #### `com.atproto.space.listBlobs`
 - **Method**: `GET`
@@ -608,7 +608,7 @@ The account portal backend is mounted under `/account/api/`. Browser clients mus
 
 - `POST /account/api/app-passwords`: Creates a scoped app password (returns plaintext once).
 - `DELETE /account/api/app-passwords` and `DELETE /account/api/app-passwords/*`: Revokes app passwords.
-- `DELETE /account/api/connected-apps`: Revokes authorized third-party OAuth client grants.
+- `DELETE /account/api/connected-apps/*`: Revokes one authorized third-party OAuth client grant. Requires a step-up from the last 10 minutes, and a second-factor step-up when multi-factor authentication is active.
 - `DELETE /account/api/sessions` and `DELETE /account/api/sessions/*`: Revokes specific browser sessions.
 - `POST /account/api/sessions/revoke-others`: Revokes all sessions except the caller's current session.
 

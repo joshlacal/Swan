@@ -1219,7 +1219,21 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
             }
             if path.hasPrefix("connected-apps/") {
                 guard let oauth else { throw SwanAccountPortalServiceError.unsupported }
-                guard context.strength.isStepUp else { throw SwanAccountPortalServiceError.forbidden }
+                // Revoking a connected app is a sensitive account operation
+                // like session revocation: the step-up must be inside the
+                // `StepUpPolicy` window, and a second factor whenever MFA is
+                // active.
+                do {
+                    let activeFactors = try await factors?.listFactors(accountDID: account.did, now: now) ?? []
+                    try StepUpPolicy().authorize(
+                        .connectedAppRevocation,
+                        strength: context.strength,
+                        mfaEnabled: !activeFactors.isEmpty,
+                        now: now
+                    )
+                } catch {
+                    throw SwanAccountPortalServiceError.forbidden
+                }
                 let appID = String(path.dropFirst("connected-apps/".count))
                 guard !appID.isEmpty, !appID.contains("/") else { throw SwanAccountPortalServiceError.invalidRequest }
                 do { try await oauth.revokeConnectedApp(accountDID: account.did, appID: appID, sessionID: context.sessionID, stepUpToken: context.stepUpToken, now: now) }

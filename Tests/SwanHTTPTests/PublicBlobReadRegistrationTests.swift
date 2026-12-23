@@ -239,6 +239,69 @@ final class PublicBlobReadRegistrationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// A public blob is uploader-supplied bytes under an uploader-declared
+    /// media type, and uploads accept any well-formed type, `text/html`
+    /// included.
+    ///
+    /// The read therefore carries the reference PDS's three response
+    /// protections (`packages/pds/src/api/com/atproto/sync/getBlob.ts`), with
+    /// its exact values: no type sniffing, a forced download, and a policy
+    /// that neither loads nor runs anything. A browser that follows a
+    /// `getBlob` link saves the bytes; it never renders them.
+    func testGetBlobServesAnHTMLBlobAsASandboxedAttachment() async throws {
+        let fixture = try await makeLiveFixture()
+        defer { fixture.scheduleCleanup() }
+
+        let bytes = Data("<!doctype html><script>document.title='x'</script>".utf8)
+        let reference = try await fixture.aliceStore.putStreaming(
+            namespace: .public,
+            mimeType: "text/html",
+            maximumBytes: PublicRepositoryLimits.requiredStreamingCARBytes
+        ) { sink in
+            try await sink(bytes)
+        }
+
+        let repository = try await PublicBlobReadTestRepository.install(
+            database: fixture.aliceStore, did: Self.alice
+        )
+        try await repository.commit([
+            .create(
+                path: try PublicRepositoryPath(collection: "app.bsky.feed.post", recordKey: "page"),
+                record: try PublicBlobReadTestRepository.record(
+                    cid: reference.cid, size: bytes.count, mimeType: "text/html"
+                )
+            ),
+        ])
+
+        let app = fixture.server.buildApplication(
+            logger: Logger(label: "PublicBlobReadRegistrationTests.html")
+        )
+        try await app.test(.router) { client in
+            try await client.execute(
+                uri: Self.blobPath + "?did=" + Self.alice + "&cid=" + reference.cid,
+                method: .get
+            ) { response in
+                XCTAssertEqual(response.status, .ok)
+                XCTAssertEqual(Data(buffer: response.body), bytes)
+                XCTAssertEqual(response.headers[.contentType], "text/html")
+                XCTAssertEqual(response.headers[.contentLength], String(bytes.count))
+                XCTAssertEqual(response.headers[.cacheControl], "no-store")
+                XCTAssertEqual(
+                    response.headers[HTTPField.Name("X-Content-Type-Options")!],
+                    "nosniff"
+                )
+                XCTAssertEqual(
+                    response.headers[HTTPField.Name("Content-Disposition")!],
+                    "attachment; filename=\"\(reference.cid)\""
+                )
+                XCTAssertEqual(
+                    response.headers[HTTPField.Name("Content-Security-Policy")!],
+                    "default-src 'none'; sandbox"
+                )
+            }
+        }
+    }
+
     /// The transfer budget is reserved for the blob's true length, not for the
     /// 256 MiB ceiling.
     ///

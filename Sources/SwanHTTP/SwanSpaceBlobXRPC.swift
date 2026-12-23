@@ -69,7 +69,6 @@ private struct AuthenticatedGetSpaceBlobHandler:
 
     struct PreparedResponse: Sendable {
         let cid: CID
-        let mimeType: String
         let blob: AuthorizedSpaceBlob
         let streamLease: PublicRepositorySpoolLease
     }
@@ -169,7 +168,6 @@ private struct AuthenticatedGetSpaceBlobHandler:
         handedOff = true
         return PreparedResponse(
             cid: target.cid,
-            mimeType: safeResponseMIMEType(blob.mimeType),
             blob: blob,
             streamLease: streamLease
         )
@@ -204,16 +202,11 @@ func registerAuthenticatedGetSpaceBlobEndpoint(
                 parameters: parameters,
                 context: request
             )
-            var headers: HTTPFields = [
-                .contentType: prepared.mimeType,
-                .cacheControl: "no-store",
-            ]
-            headers[.contentLength] = String(prepared.blob.body.contentLength)
-            headers[HTTPField.Name("X-Content-Type-Options")!] = "nosniff"
-            headers[HTTPField.Name("Content-Disposition")!] =
-                "attachment; filename=\"\(prepared.cid.string)\""
-            headers[HTTPField.Name("Content-Security-Policy")!] =
-                "default-src 'none'; sandbox"
+            let headers = swanBlobResponseHeaders(
+                cid: prepared.cid,
+                storedMIMEType: prepared.blob.mimeType,
+                contentLength: prepared.blob.body.contentLength
+            )
             return Response(
                 status: .ok,
                 headers: headers,
@@ -392,23 +385,6 @@ private func parseAuthenticatedGetSpaceBlobParameters(
     )
     _ = try blobTarget(parameters)
     return parameters
-}
-
-private func safeResponseMIMEType(_ value: String?) -> String {
-    guard let value,
-          !value.isEmpty,
-          value.utf8.count <= 255,
-          value.utf8.allSatisfy({ byte in
-              (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
-                  || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
-                  || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
-                  || "!#$&^_.+-/".utf8.contains(byte)
-          }),
-          value.filter({ $0 == "/" }).count == 1,
-          !value.hasPrefix("/"), !value.hasSuffix("/") else {
-        return "application/octet-stream"
-    }
-    return value
 }
 
 private func registerAuthenticatedSpaceBlobWrongMethods(
