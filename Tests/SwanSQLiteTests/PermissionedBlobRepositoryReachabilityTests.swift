@@ -1050,14 +1050,14 @@ final class PermissionedBlobRepositoryReachabilityTests: XCTestCase {
             }
             let stillPublic = try await database.publicBlobData(cid: publicBlob.cid)
             XCTAssertEqual(stillPublic, published)
-            let inOtherSpace = try await database.permissionedBlob(
-                space: otherSpace, author: fixture.author, cid: spaceBlob.cid
+            let inOtherSpace = try await database.blobData(
+                for: BlobReference(cid: spaceBlob.cid, namespace: .space(otherSpace))
             )
-            XCTAssertNotNil(inOtherSpace)
-            let neverLinked = try await database.permissionedBlob(
-                space: fixture.space, author: fixture.author, cid: unlinkedBlob.cid
+            XCTAssertEqual(inOtherSpace, otherSpaced)
+            let neverLinked = try await database.blobData(
+                for: BlobReference(cid: unlinkedBlob.cid, namespace: .space(fixture.space))
             )
-            XCTAssertNotNil(neverLinked, "a blob no deleted record linked is untouched")
+            XCTAssertEqual(neverLinked, unlinked, "no deleted record linked this one")
         }
     }
 

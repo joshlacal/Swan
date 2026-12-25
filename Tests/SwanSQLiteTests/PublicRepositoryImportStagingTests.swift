@@ -952,7 +952,7 @@ final class PublicRepositoryImportStagingTests: XCTestCase {
     func testBatchedBlockStagingAcrossBatchBoundariesWithDuplicates() async throws {
         let fixture = try await makeFixture()
         defer {
-            try? await fixture.database.close()
+            Task { try? await fixture.database.close() }
             try? FileManager.default.removeItem(at: fixture.root)
         }
         let binding = try binding(requestID: "batch-staging-dup", baseCID: fixture.initial.commitCID)
@@ -993,7 +993,7 @@ final class PublicRepositoryImportStagingTests: XCTestCase {
     func testMidBatchRollbackPreservesPriorCommittedBatchAndRevertsUncommittedInserts() async throws {
         let fixture = try await makeFixture()
         defer {
-            try? await fixture.database.close()
+            Task { try? await fixture.database.close() }
             try? FileManager.default.removeItem(at: fixture.root)
         }
         let binding = try binding(requestID: "mid-batch-rollback", baseCID: fixture.initial.commitCID)
