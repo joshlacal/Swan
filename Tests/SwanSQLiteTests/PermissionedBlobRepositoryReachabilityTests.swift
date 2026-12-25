@@ -879,6 +879,11 @@ final class PermissionedBlobRepositoryReachabilityTests: XCTestCase {
             )
             XCTAssertFalse(payloadExists)
             XCTAssertEqual(
+                try blobFileCount(fixture, payload), 1,
+                "the write itself unlinks nothing; its caller does, after its leases"
+            )
+            await database.reclaimReleasedBlobs()
+            XCTAssertEqual(
                 try blobFileCount(fixture, payload), 0,
                 "the bytes must leave the disk with the record"
             )
@@ -949,6 +954,7 @@ final class PermissionedBlobRepositoryReachabilityTests: XCTestCase {
                 space: fixture.space, author: fixture.author, cid: droppedBlob.cid
             )
             XCTAssertNil(droppedAfterUpdate, "an update drops the blob it no longer links")
+            await database.reclaimReleasedBlobs()
             XCTAssertEqual(try blobFileCount(fixture, dropped), 0)
 
             _ = try await database.apply(
@@ -961,6 +967,7 @@ final class PermissionedBlobRepositoryReachabilityTests: XCTestCase {
                 space: fixture.space, author: fixture.author, cid: sharedBlob.cid
             )
             XCTAssertNotNil(sharedAfterFirstDelete, "the other record still links it")
+            await database.reclaimReleasedBlobs()
             XCTAssertEqual(try blobFileCount(fixture, shared), 1)
 
             // Deleting one link and adding another in one batch keeps it too.
@@ -991,6 +998,7 @@ final class PermissionedBlobRepositoryReachabilityTests: XCTestCase {
                 space: fixture.space, author: fixture.author, cid: sharedBlob.cid
             )
             XCTAssertNil(sharedAfterLastDelete)
+            await database.reclaimReleasedBlobs()
             XCTAssertEqual(try blobFileCount(fixture, shared), 0)
         }
     }
@@ -1042,6 +1050,7 @@ final class PermissionedBlobRepositoryReachabilityTests: XCTestCase {
                 writes: [.delete(uri: fixture.record)]
             )
 
+            await database.reclaimReleasedBlobs()
             for cid in [publicBlob.cid, spaceBlob.cid] {
                 let here = try await database.permissionedBlob(
                     space: fixture.space, author: fixture.author, cid: cid
@@ -1095,9 +1104,200 @@ final class PermissionedBlobRepositoryReachabilityTests: XCTestCase {
             let stillServed = try await database.permissionedBlob(
                 space: fixture.space, author: fixture.author, cid: blob.cid
             )
+            await database.reclaimReleasedBlobs()
             XCTAssertNotNil(stillServed)
             XCTAssertEqual(try blobFileCount(fixture, payload), 1)
         }
+    }
+
+    func testAPictureUploadedAgainOutlivesTheRecordItReplaces() async throws {
+        let fixture = try PermissionedBlobReachabilityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let replacement = try SpaceRecordURI(
+            space: fixture.space, author: fixture.author,
+            collection: "app.bsky.feed.post", rkey: "replacement"
+        )
+
+        try await fixture.withDatabase { database in
+            let payload = Data("posted, deleted, posted again".utf8)
+            let blob = try await uploadLikeHTTP(payload, to: database)
+            let value = try permissionedValue(linking: [(blob.cid, payload.count)])
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"),
+                writes: [.create(
+                    uri: fixture.record, value: value,
+                    cid: CID.fromDAGCBOR(value).string
+                )]
+            )
+
+            // Upload it for the new record, delete the old one, then post.
+            _ = try await uploadLikeHTTP(payload, to: database)
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 1, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222223"),
+                writes: [.delete(uri: fixture.record)]
+            )
+            await database.reclaimReleasedBlobs()
+            let betweenRecords = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: blob.cid
+            )
+            XCTAssertNil(betweenRecords, "an upload no record links isn't served")
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 2, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222224"),
+                writes: [.create(
+                    uri: replacement, value: value,
+                    cid: CID.fromDAGCBOR(value).string
+                )]
+            )
+            let afterReplacing = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: blob.cid
+            )
+            XCTAssertNotNil(afterReplacing)
+            XCTAssertEqual(try blobFileCount(fixture, payload), 1)
+        }
+    }
+
+    func testABlobLinkedAndDroppedInOneBatchIsReleased() async throws {
+        let fixture = try PermissionedBlobReachabilityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        try await fixture.withDatabase { database in
+            let payload = Data("linked and dropped at once".utf8)
+            let blob = try await database.putBlob(payload, namespace: .staged)
+            let linking = try permissionedValue(linking: [(blob.cid, payload.count)])
+            let plain = try permissionedValue(linking: [])
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"),
+                writes: [
+                    .create(
+                        uri: fixture.record, value: linking,
+                        cid: CID.fromDAGCBOR(linking).string
+                    ),
+                    .update(
+                        uri: fixture.record, value: plain,
+                        cid: CID.fromDAGCBOR(plain).string
+                    ),
+                ]
+            )
+            await database.reclaimReleasedBlobs()
+            let stillServed = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: blob.cid
+            )
+            XCTAssertNil(stillServed)
+            XCTAssertEqual(try blobFileCount(fixture, payload), 0)
+        }
+    }
+
+    func testClearingOrReplacingARepositoryReleasesItsBlobs() async throws {
+        let fixture = try PermissionedBlobReachabilityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        // Another account's space: its authority isn't this database's to check.
+        let space = try SpaceURI(
+            authority: "did:plc:bob", spaceType: "app.bsky.bookmarks", skey: "self"
+        )
+        let record = try SpaceRecordURI(
+            space: space, author: fixture.author,
+            collection: "app.bsky.feed.post", rkey: "picture"
+        )
+
+        try await fixture.withDatabase { database in
+            let kept = Data("in the archive too".utf8)
+            let replaced = Data("only in the old repository".utf8)
+            let keptBlob = try await database.putBlob(kept, namespace: .staged)
+            let replacedBlob = try await database.putBlob(replaced, namespace: .staged)
+            let both = try permissionedValue(linking: [
+                (keptBlob.cid, kept.count), (replacedBlob.cid, replaced.count),
+            ])
+            _ = try await database.apply(
+                space: space, author: fixture.author,
+                expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"),
+                writes: [.create(
+                    uri: record, value: both,
+                    cid: CID.fromDAGCBOR(both).string
+                )]
+            )
+
+            let value = try permissionedValue(linking: [(keptBlob.cid, kept.count)])
+            let cid = CID.fromDAGCBOR(value).string
+            var digest = LtHash()
+            digest.add(element: "app.bsky.feed.post/\(record.rkey)/\(cid)")
+            _ = try await database.importSpaceRepository(
+                space: space, author: fixture.author,
+                records: [SpaceRecord(uri: record, value: value, cid: cid, revision: 0)],
+                ltHash: digest.serialized
+            )
+            await database.reclaimReleasedBlobs()
+            let keptAfterImport = try await database.permissionedBlob(
+                space: space, author: fixture.author, cid: keptBlob.cid
+            )
+            XCTAssertNotNil(keptAfterImport)
+            let replacedAfterImport = try await database.permissionedBlob(
+                space: space, author: fixture.author, cid: replacedBlob.cid
+            )
+            XCTAssertNil(replacedAfterImport)
+            XCTAssertEqual(try blobFileCount(fixture, replaced), 0)
+
+            let cleared = try await database.clearSpaceRepository(
+                space: space, author: fixture.author, keepCollections: []
+            )
+            XCTAssertNotNil(cleared)
+            await database.reclaimReleasedBlobs()
+            let keptAfterClear = try await database.permissionedBlob(
+                space: space, author: fixture.author, cid: keptBlob.cid
+            )
+            XCTAssertNil(keptAfterClear)
+            XCTAssertEqual(try blobFileCount(fixture, kept), 0)
+        }
+    }
+
+    func testAnInterruptedReclaimFinishesWhenTheAccountNextOpens() async throws {
+        let fixture = try PermissionedBlobReachabilityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let payload = Data("left behind by a crash".utf8)
+
+        try await fixture.withDatabase { database in
+            let blob = try await database.putBlob(payload, namespace: .staged)
+            let value = try permissionedValue(linking: [(blob.cid, payload.count)])
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"),
+                writes: [.create(
+                    uri: fixture.record, value: value,
+                    cid: CID.fromDAGCBOR(value).string
+                )]
+            )
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 1, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222223"),
+                writes: [.delete(uri: fixture.record)]
+            )
+        }
+        XCTAssertEqual(try blobFileCount(fixture, payload), 1)
+        try await fixture.withDatabase { _ in }
+        XCTAssertEqual(try blobFileCount(fixture, payload), 0)
+    }
+}
+
+/// Uploads through the path the HTTP handler uses, which also attaches the
+/// blob to imported records that are waiting for it.
+private func uploadLikeHTTP(
+    _ payload: Data,
+    to database: SQLiteAccountDatabase
+) async throws -> BlobReference {
+    try await database.putStreaming(
+        namespace: .staged, mimeType: "application/octet-stream", maximumBytes: 1_024
+    ) { sink in
+        try await sink(payload)
     }
 }
 

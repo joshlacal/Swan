@@ -701,6 +701,7 @@ public actor SQLitePreMigratedAccountDirectory:
                 )
             }
         }
+        await database.reclaimReleasedBlobs()
     }
 
     // MARK: Authenticated simple-space lifecycle
@@ -1668,6 +1669,7 @@ public actor SQLitePreMigratedAccountDirectory:
                         try await repository.commitStagedWrites(staged)
                     }
             }
+            await database.reclaimReleasedBlobs()
             guard !isClosed else {
                 throw SwanError.unavailable("authenticated space directory is unavailable")
             }
@@ -1700,7 +1702,7 @@ public actor SQLitePreMigratedAccountDirectory:
         // The authority keeps the records it publishes from the space's
         // configuration; they are not the caller's to clear.
         let keep: Set<String> = space.authority == author ? SpacePolicy.publishedCollections : []
-        return try await mapRepositoryMigrationErrors {
+        let cleared = try await mapRepositoryMigrationErrors {
             try await withRepositoryWriteLease(space: space, author: author) {
                 let collections = try await database.spaceRepositoryCollections(
                     space: space, author: author, excluding: keep
@@ -1720,6 +1722,8 @@ public actor SQLitePreMigratedAccountDirectory:
                 return commit != nil
             }
         }
+        await database.reclaimReleasedBlobs()
+        return cleared
     }
 
     public func importRepository(
@@ -1746,6 +1750,7 @@ public actor SQLitePreMigratedAccountDirectory:
                     }
             }
         }
+        await database.reclaimReleasedBlobs()
     }
 
     /// The caller's own preopened account database, for its account OAuth
