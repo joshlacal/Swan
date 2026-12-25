@@ -837,6 +837,303 @@ final class PermissionedBlobRepositoryReachabilityTests: XCTestCase {
             XCTAssertTrue(payloadExists, "the permissioned bytes are untouched")
         }
     }
+
+    // MARK: Blobs of deleted and changed permissioned records
+
+    func testDeletingTheLastRecordRemovesItsBlobAndFile() async throws {
+        let fixture = try PermissionedBlobReachabilityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        try await fixture.withDatabase { database in
+            let payload = Data("picture of a deleted record".utf8)
+            let blob = try await database.putBlob(payload, namespace: .staged)
+            let value = try permissionedValue(linking: [(blob.cid, payload.count)])
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"),
+                writes: [.create(
+                    uri: fixture.record, value: value,
+                    cid: CID.fromDAGCBOR(value).string
+                )]
+            )
+            let served = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: blob.cid
+            )
+            XCTAssertNotNil(served, "precondition: the record's blob is served")
+            XCTAssertEqual(try blobFileCount(fixture, payload), 1)
+
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 1, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222223"),
+                writes: [.delete(uri: fixture.record)]
+            )
+
+            let afterDelete = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: blob.cid
+            )
+            XCTAssertNil(afterDelete, "a deleted record's blob must stop being served")
+            let payloadExists = try await blobPayloadExists(
+                fixture: fixture, cid: blob.cid
+            )
+            XCTAssertFalse(payloadExists)
+            XCTAssertEqual(
+                try blobFileCount(fixture, payload), 0,
+                "the bytes must leave the disk with the record"
+            )
+
+            // The same bytes can be uploaded and linked again.
+            let again = try await database.putBlob(payload, namespace: .staged)
+            XCTAssertEqual(again.cid, blob.cid)
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 2, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222224"),
+                writes: [.create(
+                    uri: fixture.record, value: value,
+                    cid: CID.fromDAGCBOR(value).string
+                )]
+            )
+            let servedAgain = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: blob.cid
+            )
+            XCTAssertNotNil(servedAgain)
+            XCTAssertEqual(try blobFileCount(fixture, payload), 1)
+        }
+    }
+
+    func testBlobSurvivesUntilTheLastRecordLinkingItGoes() async throws {
+        let fixture = try PermissionedBlobReachabilityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let otherRecord = try SpaceRecordURI(
+            space: fixture.space, author: fixture.author,
+            collection: "app.bsky.feed.post", rkey: "other"
+        )
+
+        try await fixture.withDatabase { database in
+            let shared = Data("linked by two records".utf8)
+            let dropped = Data("dropped by an update".utf8)
+            let sharedBlob = try await database.putBlob(shared, namespace: .staged)
+            let droppedBlob = try await database.putBlob(dropped, namespace: .staged)
+            let both = try permissionedValue(linking: [
+                (sharedBlob.cid, shared.count), (droppedBlob.cid, dropped.count),
+            ])
+            let one = try permissionedValue(linking: [(sharedBlob.cid, shared.count)])
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"),
+                writes: [
+                    .create(
+                        uri: fixture.record, value: both,
+                        cid: CID.fromDAGCBOR(both).string
+                    ),
+                    .create(
+                        uri: otherRecord, value: one,
+                        cid: CID.fromDAGCBOR(one).string
+                    ),
+                ]
+            )
+
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 1, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222223"),
+                writes: [.update(
+                    uri: fixture.record, value: one,
+                    cid: CID.fromDAGCBOR(one).string
+                )]
+            )
+            let droppedAfterUpdate = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: droppedBlob.cid
+            )
+            XCTAssertNil(droppedAfterUpdate, "an update drops the blob it no longer links")
+            XCTAssertEqual(try blobFileCount(fixture, dropped), 0)
+
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 2, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222224"),
+                writes: [.delete(uri: fixture.record)]
+            )
+            let sharedAfterFirstDelete = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: sharedBlob.cid
+            )
+            XCTAssertNotNil(sharedAfterFirstDelete, "the other record still links it")
+            XCTAssertEqual(try blobFileCount(fixture, shared), 1)
+
+            // Deleting one link and adding another in one batch keeps it too.
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 3, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222225"),
+                writes: [
+                    .delete(uri: otherRecord),
+                    .create(
+                        uri: fixture.record, value: one,
+                        cid: CID.fromDAGCBOR(one).string
+                    ),
+                ]
+            )
+            let sharedAfterMove = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: sharedBlob.cid
+            )
+            XCTAssertNotNil(sharedAfterMove)
+
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 4, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222226"),
+                writes: [.delete(uri: fixture.record)]
+            )
+            let sharedAfterLastDelete = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: sharedBlob.cid
+            )
+            XCTAssertNil(sharedAfterLastDelete)
+            XCTAssertEqual(try blobFileCount(fixture, shared), 0)
+        }
+    }
+
+    func testDeletingAPermissionedRecordKeepsBytesOtherOwnersNeed() async throws {
+        let fixture = try PermissionedBlobReachabilityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let otherSpace = try SpaceURI(
+            authority: fixture.author, spaceType: "app.bsky.bookmarks", skey: "other"
+        )
+
+        try await fixture.withDatabase { database in
+            let published = Data("also in a public record".utf8)
+            let otherSpaced = Data("also in another space".utf8)
+            let unlinked = Data("in the space, linked by nothing".utf8)
+            let publicBlob = try await database.putBlob(
+                published, namespace: .public, mimeType: "application/octet-stream"
+            )
+            try await installPublicRecordReferencing(
+                database: database, fixture: fixture,
+                blobCID: try CID.parse(publicBlob.cid), size: published.count,
+                recordKey: "shared"
+            )
+            let spaceBlob = try await database.putBlob(
+                otherSpaced, namespace: .space(otherSpace)
+            )
+            _ = try await database.putBlob(
+                otherSpaced, namespace: .space(fixture.space)
+            )
+            let unlinkedBlob = try await database.putBlob(
+                unlinked, namespace: .space(fixture.space)
+            )
+            let value = try permissionedValue(linking: [
+                (publicBlob.cid, published.count), (spaceBlob.cid, otherSpaced.count),
+            ])
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"),
+                writes: [.create(
+                    uri: fixture.record, value: value,
+                    cid: CID.fromDAGCBOR(value).string
+                )]
+            )
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 1, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222223"),
+                writes: [.delete(uri: fixture.record)]
+            )
+
+            for cid in [publicBlob.cid, spaceBlob.cid] {
+                let here = try await database.permissionedBlob(
+                    space: fixture.space, author: fixture.author, cid: cid
+                )
+                XCTAssertNil(here, "this space no longer links it")
+            }
+            let stillPublic = try await database.publicBlobData(cid: publicBlob.cid)
+            XCTAssertEqual(stillPublic, published)
+            let inOtherSpace = try await database.permissionedBlob(
+                space: otherSpace, author: fixture.author, cid: spaceBlob.cid
+            )
+            XCTAssertNotNil(inOtherSpace)
+            let neverLinked = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: unlinkedBlob.cid
+            )
+            XCTAssertNotNil(neverLinked, "a blob no deleted record linked is untouched")
+        }
+    }
+
+    func testRejectedDeleteLeavesTheBlobInPlace() async throws {
+        let fixture = try PermissionedBlobReachabilityFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        try await fixture.withDatabase { database in
+            let payload = Data("kept by a rolled back delete".utf8)
+            let blob = try await database.putBlob(payload, namespace: .staged)
+            let value = try permissionedValue(linking: [(blob.cid, payload.count)])
+            _ = try await database.apply(
+                space: fixture.space, author: fixture.author,
+                expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"),
+                writes: [.create(
+                    uri: fixture.record, value: value,
+                    cid: CID.fromDAGCBOR(value).string
+                )]
+            )
+            let missing = try SpaceRecordURI(
+                space: fixture.space, author: fixture.author,
+                collection: "app.bsky.feed.post", rkey: "missing"
+            )
+            do {
+                _ = try await database.apply(
+                    space: fixture.space, author: fixture.author,
+                    expectedRevision: 1, requestID: UUID(),
+                    wireRevision: try TID(tidString: "2222222222223"),
+                    writes: [.delete(uri: fixture.record), .delete(uri: missing)]
+                )
+                XCTFail("deleting a record that isn't there must fail the batch")
+            } catch {}
+
+            let stillServed = try await database.permissionedBlob(
+                space: fixture.space, author: fixture.author, cid: blob.cid
+            )
+            XCTAssertNotNil(stillServed)
+            XCTAssertEqual(try blobFileCount(fixture, payload), 1)
+        }
+    }
+}
+
+private func permissionedValue(
+    linking blobs: [(cid: String, size: Int)]
+) throws -> Data {
+    let links = try blobs.map { blob in
+        OrderedCBORMap(entries: [
+            (key: "$type", value: "blob"),
+            (key: "ref", value: ATProtoLink(cid: try CID.parse(blob.cid))),
+            (key: "mimeType", value: "application/octet-stream"),
+            (key: "size", value: blob.size),
+        ])
+    }
+    return try DAGCBOR.encodeValue(OrderedCBORMap(entries: [
+        (key: "$type", value: "app.bsky.feed.post"),
+        (key: "blobs", value: links),
+    ]))
+}
+
+/// How many files under the account's data directory hold exactly `payload`.
+private func blobFileCount(
+    _ fixture: PermissionedBlobReachabilityFixture,
+    _ payload: Data
+) throws -> Int {
+    let files = try XCTUnwrap(FileManager.default.enumerator(
+        at: fixture.root, includingPropertiesForKeys: [.fileSizeKey]
+    ))
+    var count = 0
+    for case let file as URL in files {
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        if size == payload.count, try Data(contentsOf: file) == payload {
+            count += 1
+        }
+    }
+    return count
 }
 
 /// Installs a signed public repository commit whose record carries a typed

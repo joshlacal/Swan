@@ -4924,9 +4924,12 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         }
         _ = try sqliteRevision(expectedRevision)
 
-        return try await withConnectionGate {
+        let (commit, reclaimableDigests) = try await withConnectionGate {
             try await transaction {
-                try await applyWithoutGate(
+                let previousBlobCIDs = try await recordBlobCIDsWithoutGate(
+                    space: space, author: author, records: writes.map(\.uri)
+                )
+                let commit = try await applyWithoutGate(
                     space: space,
                     author: author,
                     expectedRevision: expectedRevision,
@@ -4936,8 +4939,21 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     eventID: eventID,
                     permissionedBlobCIDs: permissionedBlobCIDs
                 )
+                let digests = try await releaseUnlinkedSpaceBlobsWithoutGate(
+                    previousBlobCIDs, space: space, author: author
+                )
+                return (commit, digests)
             }
         }
+        // The commit stands whatever happens to these files. A failed or
+        // interrupted unlink leaves its `reclaiming` intent for the repair
+        // that runs when the account next opens.
+        for digestHex in reclaimableDigests {
+            try? await withPrivateBlobLifecycleLock(digestHex: digestHex) {
+                try await reconcilePrivateBlobLifecycleLocked(digestHex: digestHex)
+            }
+        }
+        return commit
     }
 
     /// The transaction body of ``apply(space:author:expectedRevision:requestID:wireRevision:writes:eventID:)``.
@@ -12822,6 +12838,86 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                 ]
             )
         }
+    }
+
+    /// The blobs the named records link before a batch changes them.
+    private func recordBlobCIDsWithoutGate(
+        space: SpaceURI,
+        author: String,
+        records: [SpaceRecordURI]
+    ) async throws -> Set<String> {
+        var cids = Set<String>()
+        for record in records {
+            let rows = try await connection.query(
+                """
+                SELECT blob_cid FROM permissioned_space_record_blobs
+                WHERE space_uri = ? AND author_did = ?
+                  AND collection = ? AND rkey = ?
+                """,
+                [
+                    .text(space.rawValue), .text(author),
+                    .text(record.collection), .text(record.rkey),
+                ]
+            )
+            for row in rows {
+                cids.insert(try requiredText(row, "blob_cid"))
+            }
+        }
+        return cids
+    }
+
+    /// Drops this space's claim on each candidate that no record in the space
+    /// links any more, in the transaction that removed the last link, so
+    /// `getBlob` stops serving a deleted record's blob at that commit.
+    ///
+    /// A public, staged or other-space reference keeps the payload. Without
+    /// one the payload row goes too, and its file is marked `reclaiming`; the
+    /// caller unlinks the returned digests after `COMMIT`.
+    private func releaseUnlinkedSpaceBlobsWithoutGate(
+        _ candidates: Set<String>,
+        space: SpaceURI,
+        author: String
+    ) async throws -> [String] {
+        var reclaimable: [String] = []
+        for cid in candidates.sorted() {
+            let links = try await connection.query(
+                """
+                SELECT 1 FROM permissioned_space_record_blobs
+                WHERE space_uri = ? AND author_did = ? AND blob_cid = ?
+                LIMIT 1
+                """,
+                [.text(space.rawValue), .text(author), .text(cid)]
+            )
+            guard links.isEmpty else { continue }
+            _ = try await connection.query(
+                """
+                DELETE FROM blob_namespace_references
+                WHERE cid = ? AND namespace_kind = 'space' AND space_uri = ?
+                """,
+                [.text(cid), .text(space.rawValue)]
+            )
+            let references = try await connection.query(
+                "SELECT 1 FROM blob_namespace_references WHERE cid = ? LIMIT 1",
+                [.text(cid)]
+            )
+            guard references.isEmpty,
+                  try await blobStorageKindWithoutGate(cid: cid) == .casV1 else {
+                continue
+            }
+            let digestHex = try blobDigestHex(cid: cid, allowLegacy: false)
+            _ = try await connection.query(
+                "DELETE FROM blob_payloads WHERE cid = ?", [.text(cid)]
+            )
+            // A legacy alias of the same bytes still needs the file.
+            guard try await !hasFileBackedPayloadWithoutGate(digestHex: digestHex) else {
+                continue
+            }
+            try await setBlobLifecycleStateWithoutGate(
+                digestHex: digestHex, state: .reclaiming
+            )
+            reclaimable.append(digestHex)
+        }
+        return reclaimable
     }
 
     /// CID a validated public record also references keeps (or has restored)
