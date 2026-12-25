@@ -28,17 +28,41 @@ extension SQLiteAccountDatabase {
         now: Date = Date()
     ) async throws -> PersistedRepositoryCommit? {
         try requireAccount(author)
-        return try await withConnectionGate {
+        let (commit, digests) = try await withConnectionGate {
             try await transaction {
-                try await clearSpaceRepositoryWithoutGate(
+                let previousBlobCIDs = try await spaceRepositoryBlobCIDsWithoutGate(
+                    space: space, author: author
+                )
+                let commit = try await clearSpaceRepositoryWithoutGate(
                     space: space,
                     author: author,
                     keepCollections: keepCollections,
                     eventID: eventID,
                     now: now
                 )
+                guard commit != nil else { return (commit, [String]()) }
+                return (commit, try await releaseUnlinkedSpaceBlobsWithoutGate(
+                    previousBlobCIDs, space: space, author: author
+                ))
             }
         }
+        releasedBlobDigests.formUnion(digests)
+        return commit
+    }
+
+    /// Every blob a record in the repository links.
+    private func spaceRepositoryBlobCIDsWithoutGate(
+        space: SpaceURI,
+        author: String
+    ) async throws -> Set<String> {
+        let rows = try await connection.query(
+            """
+            SELECT DISTINCT blob_cid FROM permissioned_space_record_blobs
+            WHERE space_uri = ? AND author_did = ?
+            """,
+            [.text(space.rawValue), .text(author)]
+        )
+        return Set(try rows.map { try migrationText($0, "blob_cid") })
     }
 
     /// The collections that hold records `clearSpaceRepository` would delete,
@@ -221,7 +245,7 @@ extension SQLiteAccountDatabase {
             throw SpaceCARProductionLimits.limitExceeded()
         }
         ltHash = check
-        return try await withConnectionGate {
+        let (state, digests) = try await withConnectionGate {
             try await transaction {
                 if space.authority == accountDID {
                     let rows = try await connection.query(
@@ -249,6 +273,9 @@ extension SQLiteAccountDatabase {
                 }
                 let storedRevision = try sqliteRevision(revision)
                 let repositoryValues: [SQLiteData] = [.text(space.rawValue), .text(author)]
+                let previousBlobCIDs = try await spaceRepositoryBlobCIDsWithoutGate(
+                    space: space, author: author
+                )
                 for table in [
                     "permissioned_space_record_blobs",
                     "permissioned_space_records",
@@ -283,6 +310,9 @@ extension SQLiteAccountDatabase {
                 }
                 let present = try await uploadedBlobCIDsWithoutGate(Set(available))
                 try await promotePermissionedBlobReferences(present.sorted(), space: space)
+                let released = try await releaseUnlinkedSpaceBlobsWithoutGate(
+                    previousBlobCIDs, space: space, author: author
+                )
                 let marker = try repositoryStateMarker(
                     space: space, author: author, revision: revision,
                     wireRevision: wireRevision, commitment: ltHash.commitment
@@ -292,17 +322,21 @@ extension SQLiteAccountDatabase {
                     wireRevision: wireRevision, ltHash: ltHash, marker: marker,
                     requestEntryCount: loaded?.requestEntryCount ?? 0
                 )
-                return PersistedRepositoryState(
+                return (PersistedRepositoryState(
                     space: space, author: author, revision: revision,
                     wireRevision: wireRevision, ltHash: ltHash.serialized, commit: marker
-                )
+                ), released)
             }
         }
+        releasedBlobDigests.formUnion(digests)
+        return state
     }
 
     /// Attaches a just-uploaded blob to every space whose imported records
-    /// reference it (October 29 section 5a: blobs are copied after
-    /// `importRepo`). A blob no imported record references stays staged.
+    /// reference it and don't have it yet (October 29 section 5a: blobs are
+    /// copied after `importRepo`). Any other upload stays staged for the
+    /// record it was made for, even when an existing record links the same
+    /// bytes: that record can go before the new one is written.
     func promoteImportedSpaceBlobReferences(cid: String) async throws {
         try await withConnectionGate {
             try await transaction {
@@ -310,6 +344,12 @@ extension SQLiteAccountDatabase {
                     """
                     SELECT DISTINCT space_uri FROM permissioned_space_record_blobs
                     WHERE blob_cid = ? AND author_did = ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM blob_namespace_references AS held
+                          WHERE held.cid = permissioned_space_record_blobs.blob_cid
+                            AND held.namespace_kind = 'space'
+                            AND held.space_uri = permissioned_space_record_blobs.space_uri
+                      )
                     ORDER BY space_uri
                     """,
                     [.text(cid), .text(accountDID)]

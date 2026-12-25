@@ -2319,6 +2319,10 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
     /// write enqueues work, so delivery does not wait out the idle poll.
     public nonisolated let outboxWakeSignal = PermissionedOutboxWakeSignal()
 
+    /// Files whose last blob went in a committed batch, until
+    /// ``reclaimReleasedBlobs()`` unlinks them.
+    var releasedBlobDigests: Set<String> = []
+
     /// How long an uploaded blob no commit has claimed stays staged.
     ///
     /// A staged edge is never anonymously reachable, so this bound is about
@@ -4859,6 +4863,9 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
     /// Atomically performs revision CAS, replay reservation, record mutations,
     /// state/oplog persistence, retention, and notification enqueueing. It
     /// performs no network I/O.
+    ///
+    /// The files of blobs this batch released stay on disk until the caller
+    /// runs ``reclaimReleasedBlobs()``.
     public func apply(
         space: SpaceURI,
         author: String,
@@ -4924,9 +4931,12 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         }
         _ = try sqliteRevision(expectedRevision)
 
-        return try await withConnectionGate {
+        let (commit, reclaimableDigests) = try await withConnectionGate {
             try await transaction {
-                try await applyWithoutGate(
+                let previousBlobCIDs = try await recordBlobCIDsWithoutGate(
+                    space: space, author: author, records: writes.map(\.uri)
+                )
+                let commit = try await applyWithoutGate(
                     space: space,
                     author: author,
                     expectedRevision: expectedRevision,
@@ -4936,8 +4946,16 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     eventID: eventID,
                     permissionedBlobCIDs: permissionedBlobCIDs
                 )
+                // The batch's own blobs too: it may add a link and drop it.
+                let digests = try await releaseUnlinkedSpaceBlobsWithoutGate(
+                    previousBlobCIDs.union(permissionedBlobCIDs),
+                    space: space, author: author
+                )
+                return (commit, digests)
             }
         }
+        releasedBlobDigests.formUnion(reclaimableDigests)
+        return commit
     }
 
     /// The transaction body of ``apply(space:author:expectedRevision:requestID:wireRevision:writes:eventID:)``.
@@ -9862,22 +9880,30 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
             throw SwanError.unauthorized("account database ownership mismatch")
         }
         _ = try canonicalRawBlobCID(cid)
-        let stored = try await withReadConnectionGate {
-            try await readTransaction {
-                try await requireReadablePermissionedBlobRepository(space, authorization: authorization, connection: readConnection)
-                return try await blobPayloadIfReachableWithoutGate(
-                    cid: cid,
-                    namespaceKind: "space",
-                    spaceURI: space.rawValue,
-                    connection: readConnection
-                )
+        func reachablePayload() async throws -> StoredBlobPayload? {
+            try await withReadConnectionGate {
+                try await readTransaction {
+                    try await requireReadablePermissionedBlobRepository(space, authorization: authorization, connection: readConnection)
+                    return try await blobPayloadIfReachableWithoutGate(
+                        cid: cid,
+                        namespaceKind: "space",
+                        spaceURI: space.rawValue,
+                        connection: readConnection
+                    )
+                }
             }
         }
-        guard let stored else {
+        guard let stored = try await reachablePayload() else {
             return nil
         }
-        let body = try await fileBackedBlobBody(stored)
-        return AuthorizedSpaceBlob(mimeType: stored.mimeType, body: body)
+        do {
+            let body = try await fileBackedBlobBody(stored)
+            return AuthorizedSpaceBlob(mimeType: stored.mimeType, body: body)
+        } catch {
+            // The last record linking it may have gone since the read above.
+            guard try await reachablePayload() != nil else { return nil }
+            throw error
+        }
     }
 
     /// The declared length of the same private, exact namespace reference
@@ -12824,6 +12850,102 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         }
     }
 
+    /// Unlinks the files of blobs that committed batches released.
+    ///
+    /// Call it after the write, outside any control-plane lease: a large
+    /// delete can release thousands of files. The commit stands whatever
+    /// happens here. A failed or interrupted unlink leaves its `reclaiming`
+    /// intent for the repair that runs when the account next opens.
+    public func reclaimReleasedBlobs() async {
+        let digests = releasedBlobDigests.sorted()
+        releasedBlobDigests.removeAll()
+        for digestHex in digests {
+            try? await withPrivateBlobLifecycleLock(digestHex: digestHex) {
+                try await reconcilePrivateBlobLifecycleLocked(digestHex: digestHex)
+            }
+        }
+    }
+
+    /// The blobs the named records link before a batch changes them.
+    private func recordBlobCIDsWithoutGate(
+        space: SpaceURI,
+        author: String,
+        records: [SpaceRecordURI]
+    ) async throws -> Set<String> {
+        var cids = Set<String>()
+        for record in records {
+            let rows = try await connection.query(
+                """
+                SELECT blob_cid FROM permissioned_space_record_blobs
+                WHERE space_uri = ? AND author_did = ?
+                  AND collection = ? AND rkey = ?
+                """,
+                [
+                    .text(space.rawValue), .text(author),
+                    .text(record.collection), .text(record.rkey),
+                ]
+            )
+            for row in rows {
+                cids.insert(try requiredText(row, "blob_cid"))
+            }
+        }
+        return cids
+    }
+
+    /// Drops this space's claim on each candidate that no record in the space
+    /// links any more, in the transaction that removed the last link, so
+    /// `getBlob` stops serving a deleted record's blob at that commit.
+    ///
+    /// A public, staged or other-space reference keeps the payload. Without
+    /// one the payload row goes too, and its file is marked `reclaiming`; the
+    /// caller adds the returned digests to `releasedBlobDigests` after `COMMIT`.
+    func releaseUnlinkedSpaceBlobsWithoutGate(
+        _ candidates: Set<String>,
+        space: SpaceURI,
+        author: String
+    ) async throws -> [String] {
+        var reclaimable: [String] = []
+        for cid in candidates.sorted() {
+            let links = try await connection.query(
+                """
+                SELECT 1 FROM permissioned_space_record_blobs
+                WHERE space_uri = ? AND author_did = ? AND blob_cid = ?
+                LIMIT 1
+                """,
+                [.text(space.rawValue), .text(author), .text(cid)]
+            )
+            guard links.isEmpty else { continue }
+            _ = try await connection.query(
+                """
+                DELETE FROM blob_namespace_references
+                WHERE cid = ? AND namespace_kind = 'space' AND space_uri = ?
+                """,
+                [.text(cid), .text(space.rawValue)]
+            )
+            let references = try await connection.query(
+                "SELECT 1 FROM blob_namespace_references WHERE cid = ? LIMIT 1",
+                [.text(cid)]
+            )
+            guard references.isEmpty,
+                  try await blobStorageKindWithoutGate(cid: cid) == .casV1 else {
+                continue
+            }
+            let digestHex = try blobDigestHex(cid: cid, allowLegacy: false)
+            _ = try await connection.query(
+                "DELETE FROM blob_payloads WHERE cid = ?", [.text(cid)]
+            )
+            // A legacy alias of the same bytes still needs the file.
+            guard try await !hasFileBackedPayloadWithoutGate(digestHex: digestHex) else {
+                continue
+            }
+            try await setBlobLifecycleStateWithoutGate(
+                digestHex: digestHex, state: .reclaiming
+            )
+            reclaimable.append(digestHex)
+        }
+        return reclaimable
+    }
+
     /// CID a validated public record also references keeps (or has restored)
     /// its public reference — that blob is genuinely published and
     /// `com.atproto.sync.getBlob` must keep serving it. Existing private
@@ -13597,6 +13719,7 @@ public actor DurableSpaceRepository {
             writes: sqliteWrites,
             eventID: eventID
         )
+        await database.reclaimReleasedBlobs()
         return persisted.entries.map(oplogEntry(from:))
     }
 
@@ -13622,7 +13745,9 @@ public actor DurableSpaceRepository {
             wireRevision: wireRevision,
             authorization: authorization
         )
-        return try await commitStagedWrites(staged)
+        let results = try await commitStagedWrites(staged)
+        await database.reclaimReleasedBlobs()
+        return results
     }
 
     /// The preflight half of `applyAuthorizedWrites`: limit validation, the
@@ -13712,7 +13837,8 @@ public actor DurableSpaceRepository {
     /// transaction over an already-staged batch.  Nothing here reads the
     /// control store, so a caller may hold a control-plane write lease across
     /// it.  The revision CAS inside `database.apply` — not the staging read —
-    /// is what rejects a batch staged against a superseded revision.
+    /// is what rejects a batch staged against a superseded revision.  The caller
+    /// runs `reclaimReleasedBlobs()` once that lease has ended.
     public func commitStagedWrites(
         _ staged: StagedAuthorizedWriteBatch
     ) async throws -> [AuthorizedSpaceRepositoryWriteResult] {
