@@ -17,3 +17,111 @@ test.describe('account portal over local HTTPS', () => {
     await expect(page.locator('script')).toHaveCount(0);
   });
 });
+
+test.describe('account settings using fixture snapshots', () => {
+  const account = {
+    did: 'did:plc:abcdefghijklmnopqrstuvwx',
+    handle: 'reader.example.test',
+    lifecycle: 'active'
+  };
+  const snapshot = {
+    account,
+    factors: [
+      { id: 'one', kind: 'passkey', label: 'Laptop', enabled: 'true' },
+      { id: 'two', kind: 'totp', label: 'Old phone', enabled: 'false' },
+      { id: 'three', kind: 'recoveryCode', label: 'Codes', enabled: true }
+    ],
+    sessions: [{ id: 'here', label: 'This browser', kind: 'management', lastSeen: 'now', current: true }],
+    apps: [{ id: 'example', name: 'Example client', scopes: ['atproto'], createdAt: '2026-12-01' }],
+    passwords: [{ name: 'Long-running example client', scopes: ['com.example.long.permission.name'], createdAt: '2026-12-01' }],
+    strength: 'password'
+  };
+
+  test('reports missing identity and enabled methods without inventing recovery counts', async ({ page }) => {
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: snapshot }));
+    await page.goto('/account');
+    const main = page.getByRole('main');
+    await expect(main.getByText('Unavailable')).toBeVisible();
+    await expect(main.getByText('Verified')).toHaveCount(0);
+    await main.getByRole('button', { name: 'Passkeys & authenticators 1' }).click();
+    await expect(page.getByRole('heading', { level: 1, name: 'Security' })).toBeFocused();
+    await expect(main.getByText('Laptop')).toBeVisible();
+    await expect(main.getByText('No authenticator app enrolled.')).toBeVisible();
+    await page.getByRole('navigation').getByRole('button', { name: 'Overview' }).click();
+    await main.getByRole('button', { name: 'Recovery codes Configured' }).click();
+    await expect(main.getByText('Recovery codes set up')).toBeVisible();
+    await expect(main.getByText(/10 single-use|••••-/)).toHaveCount(0);
+    await page.getByRole('navigation').getByRole('button', { name: 'Profile' }).click();
+    await expect(main.getByText(/Verified|PLC directory/)).toHaveCount(0);
+  });
+
+  test('all nine sections fit on a small phone with a long handle', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    const handle = 'a-very-long-account-name-on-a-personal-domain.example.test';
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: {
+      ...snapshot, account: { ...account, handle },
+      identity: { method: 'didWeb', handle, state: 'suspended' }
+    } }));
+    await page.goto('/account');
+    const picker = page.getByRole('combobox', { name: 'Account section' });
+    await expect(picker.getByRole('option')).toHaveCount(9);
+    await expect(page.getByText('suspended', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Active sessions 1' }).click();
+    await expect(picker).toHaveValue('sessions');
+    await expect(page.getByText('This session')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign out others' })).toBeDisabled();
+    await picker.selectOption('passwords');
+    await expect(page.getByRole('button', { name: /Revoke app password/ })).toBeInViewport();
+    for (const label of await picker.getByRole('option').allTextContents()) {
+      await picker.selectOption({ label });
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText(label);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), label).toBeLessThanOrEqual(360);
+    }
+  });
+
+  test('section history and refresh errors preserve the last available settings', async ({ page }) => {
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: snapshot }));
+    await page.goto('/account#sessions');
+    const title = page.getByRole('heading', { level: 1 });
+    await expect(title).toHaveText('Sessions');
+    await page.getByRole('button', { name: 'Skip to account content' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(title).toBeFocused();
+    await page.getByRole('navigation').getByRole('button', { name: 'Profile' }).click();
+    await expect(page).toHaveURL(/#profile$/);
+    await page.goBack();
+    await expect(title).toHaveText('Sessions');
+    await page.route('**/account/api/portal', (route) => route.fulfill({ status: 503, json: {} }), { times: 1 });
+    await page.getByRole('button', { name: 'Refresh data' }).click();
+    await expect(page.getByRole('alert')).toContainText('last available details');
+    await expect(page.getByText('This session')).toBeVisible();
+    await page.getByRole('button', { name: 'Retry' }).click();
+    await expect(page.getByRole('button', { name: 'Refresh data' })).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+
+  test('refreshing an expired session clears the old account and returns to sign-in', async ({ page }) => {
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: snapshot }));
+    await page.goto('/account');
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    await page.route('**/account/api/portal', (route) => route.fulfill({
+      status: 401, json: { code: 'authentication_required' }
+    }));
+    await page.getByRole('button', { name: 'Refresh data' }).click();
+    await expect(page.getByLabel('Handle or DID')).toBeVisible();
+    await expect(page.getByText(account.handle, { exact: false })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+
+  test('sign-in fields are named and do not capitalize handles on phones', async ({ page }) => {
+    await page.route('**/account/api/portal', (route) => route.fulfill({
+      status: 401, json: { code: 'authentication_required' }
+    }));
+    await page.goto('/account');
+    await expect(page.getByLabel('Handle or DID')).toHaveAttribute('autocapitalize', 'none');
+    await expect(page.getByLabel('Password')).toHaveAttribute('autocomplete', 'current-password');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+});

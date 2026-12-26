@@ -3,7 +3,7 @@
   import { currentAccount } from '$lib/stores/portal';
 
   const isActive = $derived($currentAccount?.lifecycle === 'active');
-  const lifecycleStatus = $derived($currentAccount?.lifecycle?.toUpperCase() || 'ACTIVE');
+  const lifecycleStatus = $derived($currentAccount?.lifecycle?.toUpperCase() || 'UNAVAILABLE');
 </script>
 
 <div class="flex flex-col gap-6">

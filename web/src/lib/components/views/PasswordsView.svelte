@@ -42,66 +42,40 @@
         Passwords for clients and bots that do not support OAuth. Each password can be scoped and revoked independently.
       </p>
 
-      <div class="overflow-x-auto">
-        {#if $activePasswords.length === 0}
-          <div class="py-8 text-center text-sm text-base-content/60">No app passwords configured.</div>
+      <ul class="divide-y divide-base-300">
+        {#each $activePasswords as password (password.name)}
+          <li class="flex flex-wrap items-center justify-between gap-3 py-4">
+            <div class="min-w-0">
+              <h3 class="font-medium">{password.name}</h3>
+              <p class="mt-1 text-sm text-base-content/75">
+                Created {password.createdAt || 'date unavailable'} · Last used {password.lastUsedAt || 'never'}
+              </p>
+              {#if password.scopes?.length}
+                <div class="flex flex-wrap gap-1 mt-2">
+                  {#each password.scopes as scope}
+                    <span class="badge badge-neutral badge-sm">{scope}</span>
+                  {/each}
+                </div>
+              {:else}
+                <p class="mt-2 text-sm">No scopes listed</p>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="btn btn-error btn-outline btn-sm"
+              disabled={revokingName === password.name}
+              onclick={() => handleRevokePassword(password.name)}
+              aria-label={`Revoke app password ${password.name}`}
+            >
+              {revokingName === password.name ? 'Revoking…' : 'Revoke'}
+            </button>
+          </li>
         {:else}
-          <table class="table table-sm">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Scopes</th>
-                <th>Created</th>
-                <th>Last used</th>
-                <th class="text-end">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each $activePasswords as password (password.name)}
-                <tr>
-                  <td>
-                    <span class="font-medium text-base-content">{password.name}</span>
-                  </td>
-                  <td>
-                    {#if password.scopes && password.scopes.length > 0}
-                      <div class="flex flex-wrap gap-1">
-                        {#each password.scopes as scope}
-                          <span class="badge badge-neutral badge-xs">{scope}</span>
-                        {/each}
-                      </div>
-                    {:else}
-                      <span class="text-xs text-base-content/50">—</span>
-                    {/if}
-                  </td>
-                  <td>
-                    <span class="text-xs text-base-content/70">{password.createdAt || 'recently'}</span>
-                  </td>
-                  <td>
-                    <span class="text-xs text-base-content/70">{password.lastUsedAt || 'Never'}</span>
-                  </td>
-                  <td class="text-end">
-                    <button
-                      type="button"
-                      class="btn btn-error btn-xs"
-                      disabled={revokingName === password.name}
-                      onclick={() => handleRevokePassword(password.name)}
-                      aria-label={`Revoke app password ${password.name}`}
-                    >
-                      {#if revokingName === password.name}
-                        <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>
-                      {:else}
-                        Revoke
-                      {/if}
-                    </button>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        {/if}
-      </div>
+          <li class="py-8 text-center text-sm text-base-content/60">No app passwords configured.</li>
+        {/each}
+      </ul>
 
-      <div class="alert alert-warning/10 text-xs text-base-content/80 mt-2">
+      <div class="alert alert-warning bg-warning/10 border border-warning/20 text-xs text-base-content mt-2">
         <span>App passwords are hashed with Argon2id and cannot be viewed again after creation.</span>
       </div>
     </div>
