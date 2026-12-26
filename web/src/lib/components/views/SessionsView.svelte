@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { portal, activeSessions } from '$lib/stores/portal';
   import { toasts } from '$lib/stores/toasts';
   import { api } from '$lib/api';
@@ -10,32 +11,65 @@
     $activeSessions.filter((s) => !s.current).length > 0 && !revokingOthers
   );
 
-  async function handleRevokeSession(sessionId: string, sessionLabel: string) {
+  let feedback = $state<HTMLDivElement>();
+  let success = $state<{ summary: string; device?: string }>();
+  let error = $state('');
+
+  // Keep long device names in the document flow. If the reader has already
+  // left this section, use the usual notification without moving their focus.
+  function reportSuccess(summary: string, device?: string) {
+    if (feedback?.isConnected) success = { summary, device };
+    else toasts.success(summary);
+  }
+
+  function reportError(text: string) {
+    if (feedback?.isConnected) error = text;
+    else toasts.error(text);
+  }
+
+  function beginAction(button: HTMLButtonElement) {
+    const hadFocus = document.activeElement === button;
+    success = undefined;
+    error = '';
+    return async () => {
+      await tick();
+      if (!hadFocus || document.activeElement !== document.body || !feedback?.isConnected) return;
+      // Never put focus automatically on another destructive action.
+      if (error && !success && button.isConnected && !button.disabled) button.focus();
+      else feedback.focus();
+    };
+  }
+
+  async function handleRevokeSession(sessionId: string, sessionLabel: string, button: HTMLButtonElement) {
+    const restoreFocus = beginAction(button);
     revokingId = sessionId;
     try {
       await api.revokeSession(sessionId);
-      toasts.success(`Session "${sessionLabel}" revoked.`);
+      reportSuccess('Session revoked.', sessionLabel);
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
     } catch (err: any) {
-      toasts.error(err.message || 'Failed to revoke session.');
+      reportError(err.message || 'Failed to revoke session.');
     } finally {
       revokingId = null;
+      await restoreFocus();
     }
   }
 
-  async function handleRevokeOthers() {
+  async function handleRevokeOthers(button: HTMLButtonElement) {
     if (!canRevokeOthers) return;
+    const restoreFocus = beginAction(button);
     revokingOthers = true;
     try {
       await api.revokeOtherSessions();
-      toasts.success('All other sessions were signed out.');
+      reportSuccess('All other sessions were signed out.');
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
     } catch (err: any) {
-      toasts.error(err.message || 'Failed to sign out other sessions.');
+      reportError(err.message || 'Failed to sign out other sessions.');
     } finally {
       revokingOthers = false;
+      await restoreFocus();
     }
   }
 </script>
@@ -52,7 +86,7 @@
           type="button"
           class="btn btn-outline btn-error btn-sm"
           disabled={!canRevokeOthers}
-          onclick={handleRevokeOthers}
+          onclick={(event) => handleRevokeOthers(event.currentTarget)}
         >
           {#if revokingOthers}
             <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>
@@ -66,6 +100,22 @@
       <p class="text-sm text-base-content/70">
         Review signed-in browsers and apps. Revoking a session signs that client out.
       </p>
+
+      <div
+        bind:this={feedback}
+        tabindex="-1"
+        role="status"
+        aria-atomic="true"
+        class="empty:hidden min-w-0 rounded-lg bg-base-200 text-sm px-4 py-3"
+      >
+        {#if success}
+          <p class="font-semibold">{success.summary}</p>
+          {#if success.device}
+            <p class="truncate text-base-content/80" title={success.device}>{success.device}</p>
+          {/if}
+        {/if}
+        {#if error}<p class="font-medium">{error}</p>{/if}
+      </div>
 
       <ul class="divide-y divide-base-300">
         {#each $activeSessions as session (session.id)}
@@ -83,7 +133,7 @@
                 type="button"
                 class="btn btn-error btn-outline btn-sm"
                 disabled={revokingId === session.id}
-                onclick={() => handleRevokeSession(session.id, session.label)}
+                onclick={(event) => handleRevokeSession(session.id, session.label, event.currentTarget)}
                 aria-label={`Revoke session ${session.label}`}
               >
                 {revokingId === session.id ? 'Revoking…' : 'Revoke'}
