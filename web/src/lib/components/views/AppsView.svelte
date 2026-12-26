@@ -86,7 +86,7 @@
         </div>
       {/if}
 
-      <div class="alert alert-warning/10 text-xs text-base-content/80 mt-2">
+      <div class="alert alert-warning bg-warning/10 border border-warning/20 text-xs text-base-content mt-2">
         <span>Revoking an app invalidates its DPoP-bound tokens and rejects further requests immediately.</span>
       </div>
     </div>

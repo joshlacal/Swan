@@ -57,14 +57,30 @@
     } catch (caught) {
       // The API throws a structured response even for an ordinary signed-out visit.
       const signedOut = caught && typeof caught === 'object' && 'status' in caught && caught.status === 401;
-      portal.setError(signedOut ? null : 'Couldn’t load your account. Check your connection and try again.');
+      if (signedOut) {
+        portal.reset();
+      } else {
+        portal.setError('Couldn’t load your account. Check your connection and try again.');
+      }
     } finally {
       portal.setLoading(false);
     }
   }
 
-  onMount(async () => {
-    await loadPortal();
+  function sectionFromUrl(): NavigationSection {
+    const hash = window.location.hash.slice(1);
+    return SECTIONS.find(({ id }) => id === hash)?.id ?? 'overview';
+  }
+
+  onMount(() => {
+    const syncSection = () => {
+      if ($portal.snapshot && sectionFromUrl() !== $portal.activeTab) {
+        void showSection(sectionFromUrl());
+      }
+    };
+    window.addEventListener('hashchange', syncSection);
+    void loadPortal().then(syncSection);
+    return () => window.removeEventListener('hashchange', syncSection);
   });
 
   async function signIn(e: SubmitEvent) {
@@ -76,6 +92,7 @@
     try {
       const result = await api.login({ handle: handle.trim(), password });
       portal.setSnapshot(result.snapshot);
+      portal.selectTab(sectionFromUrl());
       toasts.success('Signed in successfully.');
       password = '';
     } catch (caught) {
@@ -98,7 +115,12 @@
 
   let heading = $state<HTMLHeadingElement>();
 
-  async function handleSelectSection(sectionId: NavigationSection) {
+  function handleSelectSection(sectionId: NavigationSection) {
+    if (sectionId !== sectionFromUrl()) window.location.hash = sectionId;
+    return showSection(sectionId);
+  }
+
+  async function showSection(sectionId: NavigationSection) {
     portal.selectTab(sectionId);
     await tick();
     heading?.focus({ preventScroll: true });
@@ -126,7 +148,7 @@
     <span class="loading loading-spinner loading-lg text-primary"></span>
     <p class="text-sm text-base-content/60">Loading account…</p>
   </main>
-{:else if $portal.error || !$portal.snapshot}
+{:else if !$portal.snapshot}
   <main class="min-h-screen flex items-center justify-center p-4" aria-labelledby="sign-in-title">
     <div class="card bg-base-100 w-full max-w-sm shadow-sm">
       <div class="card-body gap-4">
@@ -200,6 +222,11 @@
     </div>
   </main>
 {:else}
+  <button
+    type="button"
+    class="sr-only focus:not-sr-only focus:btn"
+    onclick={() => heading?.focus()}
+  >Skip to account content</button>
   <header class="portal-header">
     <div class="portal-width flex items-center gap-3 py-4">
       {@render wordmark()}
@@ -251,6 +278,12 @@
           </svg>
         </button>
       </div>
+      {#if $portal.error}
+        <div class="alert alert-warning mb-4" role="alert">
+          Couldn’t refresh your account. Showing the last available details.
+          <button type="button" class="btn btn-sm btn-outline" onclick={loadPortal}>Retry</button>
+        </div>
+      {/if}
       <div class="view-viewport">
         {#if $portal.activeTab === 'overview'}
           <OverviewView onSelect={handleSelectSection} />
