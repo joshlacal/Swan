@@ -2,3 +2,112 @@
 @plugin 'daisyui' {
   themes: light --default, dark --prefersdark;
 }
+
+:root {
+  /* Keep daisyUI from requesting a data URI under the portal’s self-only image policy. */
+  --fx-noise: none;
+  --color-primary: #126052;
+  --color-primary-content: #fff;
+  --color-base-200: #f3f6f4;
+  --color-base-300: #d5e0da;
+  --color-base-content: #172f2d;
+  --swan-tint: #dbece4;
+  --radius-box: 1rem;
+  --radius-field: .65rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-primary: #97dfc6;
+    --color-primary-content: #0e2f29;
+    --color-base-100: #192d2b;
+    --color-base-200: #102220;
+    --color-base-300: #39524e;
+    --color-base-content: #ecf7f3;
+    --swan-tint: #24453e;
+  }
+}
+
+.wordmark,
+.section-title {
+  font: 600 2rem/1.1 Georgia, 'Times New Roman', serif;
+  letter-spacing: -.035em;
+}
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  color: var(--color-primary);
+}
+
+.portal-header {
+  border-bottom: 1px solid var(--color-base-300);
+  background: var(--color-base-100);
+}
+.portal-width {
+  width: min(70rem, 100% - 2rem);
+  margin-inline: auto;
+}
+.portal-layout {
+  display: grid;
+  gap: 1.25rem;
+  grid-template-columns: minmax(0, 1fr);
+  padding-block: 1.25rem 3rem;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 48rem) {
+  .portal-layout {
+    grid-template-columns: 14rem minmax(0, 1fr);
+    gap: clamp(1.5rem, 4vw, 4rem);
+    padding-top: 2.5rem;
+  }
+}
+.section-link {
+  display: flex;
+  align-items: center;
+  gap: .85rem;
+  padding: .75rem 1rem;
+  border-radius: var(--radius-field);
+  font-size: .95rem;
+  cursor: pointer;
+}
+.section-link:hover {
+  background: var(--color-base-100);
+}
+.section-link[aria-current] {
+  color: var(--color-primary);
+  background: var(--swan-tint);
+  font-weight: 650;
+}
+.section-link:nth-child(8) {
+  margin-top: 1rem;
+}
+:where(.portal-layout, .portal-header, main) :is(button.btn, .select, .input) {
+  min-height: 2.75rem;
+}
+:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 3px;
+}
+
+/* SvelteKit renders its announcer with inline styling, blocked by the portal
+   policy. Keep it available to screen readers in the bundled stylesheet. */
+#svelte-announcer {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.portal-layout .badge {
+  height: auto;
+  min-height: var(--size);
+  padding-block: .25rem;
+}
+.portal-layout .alert-info {
+  color: var(--color-base-content);
+}
+.section-title:focus-visible {
+  outline: none;
+}

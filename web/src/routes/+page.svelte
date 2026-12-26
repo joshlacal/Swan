@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { fade } from 'svelte/transition';
+  import { onMount, tick } from 'svelte';
 
   // API Client & Stores
   import { api, bootstrap } from '$lib/api';
@@ -10,9 +9,8 @@
     currentAccount,
     type NavigationSection
   } from '$lib/stores/portal';
-  import { modals, activeModal } from '$lib/stores/modals';
+  import { modals } from '$lib/stores/modals';
   import { toasts } from '$lib/stores/toasts';
-  import { stepup } from '$lib/stores/stepup';
 
   // Section Views
   import OverviewView from '$lib/components/views/OverviewView.svelte';
@@ -37,7 +35,7 @@
 
   // UI Primitives
   import ToastContainer from '$lib/components/ui/ToastContainer.svelte';
-  import Spinner from '$lib/components/ui/Spinner.svelte';
+  import SectionIcon from '$lib/components/ui/SectionIcon.svelte';
 
   // Component Reactive State
   let handle = $state('');
@@ -57,8 +55,9 @@
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
     } catch (caught) {
-      const msg = caught instanceof Error ? caught.message : 'Please sign in to manage this account.';
-      portal.setError(msg);
+      // The API throws a structured response even for an ordinary signed-out visit.
+      const signedOut = caught && typeof caught === 'object' && 'status' in caught && caught.status === 401;
+      portal.setError(signedOut ? null : 'Couldn’t load your account. Check your connection and try again.');
     } finally {
       portal.setLoading(false);
     }
@@ -97,15 +96,30 @@
     }
   }
 
-  function handleSelectSection(sectionId: NavigationSection) {
+  let heading = $state<HTMLHeadingElement>();
+
+  async function handleSelectSection(sectionId: NavigationSection) {
     portal.selectTab(sectionId);
+    await tick();
+    heading?.focus({ preventScroll: true });
+    window.scrollTo({ top: 0 });
   }
 </script>
 
 <svelte:head>
-  <title>Swan / Account</title>
+  <title>{$portal.snapshot ? currentSection.label : 'Account'} · Swan</title>
   <meta name="description" content="Account management for Swan." />
 </svelte:head>
+
+{#snippet wordmark()}
+  <span class="wordmark">
+    <svg width="38" height="34" viewBox="0 0 44 38" aria-hidden="true" fill="currentColor">
+      <path d="M2 12C8 18 19 11 28 23c3-7-7-12-3-19 3-5 11-4 12 2l6 4-9-1c-1-4-7-3-5 2 2 5 10 10 7 16-4 8-24 7-30-3 7 3 13 3 17 2C12 26 5 21 2 12Z"/>
+      <path d="M4 34q9-2 17 0t19 0q-8 5-19 2T4 34Z"/>
+    </svg>
+    Swan
+  </span>
+{/snippet}
 
 {#if $portal.loading}
   <main class="min-h-screen flex flex-col items-center justify-center gap-3 p-4" aria-live="polite">
@@ -116,9 +130,10 @@
   <main class="min-h-screen flex items-center justify-center p-4" aria-labelledby="sign-in-title">
     <div class="card bg-base-100 w-full max-w-sm shadow-sm">
       <div class="card-body gap-4">
-        <h1 class="card-title text-xl" id="sign-in-title">Sign in</h1>
+        {@render wordmark()}
+        <h1 class="text-2xl font-semibold" id="sign-in-title">Sign in to your account</h1>
 
-        {#if $portal.error && $portal.error !== 'Authentication required. Please sign in.'}
+        {#if $portal.error}
           <div class="alert alert-error text-sm" role="alert">
             <span>{$portal.error}</span>
             <button type="button" class="btn btn-xs btn-outline" onclick={loadPortal}>Retry</button>
@@ -132,22 +147,26 @@
         {/if}
 
         <form class="flex flex-col gap-3" onsubmit={signIn}>
-          <fieldset class="fieldset gap-1">
-            <legend class="fieldset-legend">Handle or DID</legend>
+          <div class="grid gap-1">
+            <label class="font-medium" for="handle">Handle or DID</label>
             <input
+              id="handle"
               class="input w-full"
               bind:value={handle}
               autocomplete="username"
+              autocapitalize="none"
+              spellcheck="false"
               placeholder="alice.swan.place"
               required
               maxlength="2048"
               disabled={signingIn}
             />
-          </fieldset>
+          </div>
 
-          <fieldset class="fieldset gap-1">
-            <legend class="fieldset-legend">Password</legend>
+          <div class="grid gap-1">
+            <label class="font-medium" for="password">Password</label>
             <input
+              id="password"
               class="input w-full"
               type="password"
               bind:value={password}
@@ -157,12 +176,12 @@
               maxlength="4096"
               disabled={signingIn}
             />
-          </fieldset>
+          </div>
 
           <button
             type="submit"
             class="btn btn-primary w-full mt-2"
-            disabled={signingIn || !handle || !password}
+            disabled={signingIn || !handle.trim() || !password}
           >
             {#if signingIn}
               <span class="loading loading-spinner loading-sm"></span> Signing in…
@@ -181,60 +200,60 @@
     </div>
   </main>
 {:else}
-  <div class="mx-auto w-full max-w-5xl p-4 sm:p-6 flex flex-col gap-4">
-    <header class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-base-300">
-      <div class="flex items-center gap-3">
-        <span class="font-bold text-lg">Swan</span>
-        <span class="text-base-content/30">/</span>
-        <div class="flex flex-col">
-          <span class="font-semibold leading-tight">@{$currentAccount?.handle || 'swan-user'}</span>
-          {#if $currentAccount?.did}
-            <span class="font-mono break-all text-xs text-base-content/60">{$currentAccount.did}</span>
-          {/if}
-        </div>
-      </div>
-      <div class="flex items-center gap-2">
-        {#if $portal.lastUpdated}
-          <span class="text-xs text-base-content/60">
-            Updated {new Date($portal.lastUpdated).toLocaleTimeString()}
-          </span>
-        {/if}
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs"
-          onclick={loadPortal}
-          title="Refresh snapshot"
-          aria-label="Refresh data"
-        >
-          ↻
-        </button>
-        <button type="button" class="btn btn-outline btn-sm" onclick={signOut}>
-          Sign out
-        </button>
-      </div>
-    </header>
+  <header class="portal-header">
+    <div class="portal-width flex items-center gap-3 py-4">
+      {@render wordmark()}
+      <span class="ms-auto min-w-0 truncate font-medium" title={$currentAccount?.handle}>
+        {#if $currentAccount?.handle}@{$currentAccount.handle}{/if}
+      </span>
+      <button type="button" class="btn btn-outline shrink-0" onclick={signOut}>Sign out</button>
+    </div>
+  </header>
 
-    <nav class="overflow-x-auto" aria-label="Portal navigation">
-      <div class="tabs tabs-box min-w-max" role="tablist">
+  <div class="portal-width portal-layout">
+    <nav aria-label="Account sections">
+      <select
+        aria-label="Account section"
+        class="select w-full md:hidden"
+        value={$portal.activeTab}
+        onchange={(event) => handleSelectSection(event.currentTarget.value as NavigationSection)}
+      >
+        {#each SECTIONS as section}
+          <option value={section.id}>{section.label}</option>
+        {/each}
+      </select>
+      <div class="hidden md:grid gap-1">
         {#each SECTIONS as section}
           <button
             type="button"
-            role="tab"
-            class="tab"
-            class:tab-active={$portal.activeTab === section.id}
-            aria-selected={$portal.activeTab === section.id}
+            class="section-link"
+            aria-current={$portal.activeTab === section.id ? 'page' : undefined}
             onclick={() => handleSelectSection(section.id)}
           >
+            <SectionIcon section={section.id} />
             {section.label}
           </button>
         {/each}
       </div>
     </nav>
 
-    <main class="flex flex-col gap-4" aria-live="polite">
-      <div class="view-viewport" in:fade={{ duration: 120 }}>
+    <main class="min-w-0">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
+        <h1 bind:this={heading} tabindex="-1" class="section-title">{currentSection.label}</h1>
+        <button type="button" class="btn btn-ghost gap-2 px-2" onclick={loadPortal} aria-label="Refresh data">
+          {#if $portal.lastUpdated}
+            <span class="text-xs text-base-content/75 font-normal">
+              Updated {new Date($portal.lastUpdated).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+            </span>
+          {/if}
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/>
+          </svg>
+        </button>
+      </div>
+      <div class="view-viewport">
         {#if $portal.activeTab === 'overview'}
-          <OverviewView />
+          <OverviewView onSelect={handleSelectSection} />
         {:else if $portal.activeTab === 'profile'}
           <ProfileView />
         {:else if $portal.activeTab === 'security'}

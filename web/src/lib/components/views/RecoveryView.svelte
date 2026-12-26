@@ -1,9 +1,9 @@
 <script lang="ts">
   import { modals } from '$lib/stores/modals';
-  import { activeFactors, currentAccount } from '$lib/stores/portal';
+  import { enabledFactors, currentAccount } from '$lib/stores/portal';
 
   const hasRecoveryFactor = $derived(
-    $activeFactors.some((f) => f.kind === 'recoveryCode')
+    $enabledFactors.some((f) => f.kind === 'recoveryCode')
   );
   const email = $derived($currentAccount?.email || null);
 </script>
@@ -40,10 +40,10 @@
           <span class="inline-block w-2.5 h-2.5 rounded-full {hasRecoveryFactor ? 'bg-success' : 'bg-neutral'}"></span>
           <div>
             <div class="font-medium text-sm">
-              {hasRecoveryFactor ? '10 single-use recovery codes active' : 'No recovery codes generated'}
+              {hasRecoveryFactor ? 'Recovery codes set up' : 'Set up recovery codes'}
             </div>
             <div class="text-xs text-base-content/60">
-              {hasRecoveryFactor ? 'Ready for emergency sign-in and step-up authorization' : 'Generate codes to use for emergency account recovery'}
+              {hasRecoveryFactor ? 'Swan does not show how many codes remain. If you lose your copy, generate a new set.' : 'Generate codes to use for emergency account recovery'}
             </div>
           </div>
         </div>
@@ -52,20 +52,9 @@
           class="btn btn-outline btn-sm self-start sm:self-auto"
           onclick={() => modals.open('recovery-rotate')}
         >
-          Rotate recovery codes
+          {hasRecoveryFactor ? 'Replace recovery codes' : 'Generate recovery codes'}
         </button>
       </div>
-
-      {#if hasRecoveryFactor}
-        <div class="grid grid-cols-2 gap-2" aria-label="Active recovery codes">
-          {#each Array(10) as _, i}
-            <div class="flex items-center justify-between p-2 rounded bg-base-200/60 font-mono text-xs text-base-content/70 border border-base-300">
-              <span>{String(i + 1).padStart(2, '0')}.</span>
-              <span>••••-••••</span>
-            </div>
-          {/each}
-        </div>
-      {/if}
 
       <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div class="card card-border bg-base-200/30 p-3.5">
@@ -86,7 +75,7 @@
       </div>
 
       <div class="alert alert-info bg-info/10 text-info-content text-xs border border-info/20">
-        <span>Viewing or rotating recovery codes requires password confirmation or multi-factor authentication.</span>
+        <span>Save new codes when they appear. You can’t view them again.</span>
       </div>
     </div>
   </section>
