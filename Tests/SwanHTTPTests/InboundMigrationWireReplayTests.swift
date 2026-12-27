@@ -444,7 +444,8 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
             )
             let actorPreferencesXRPC = SwanActorPreferencesXRPCServer(
                 authorizer: oauthAuthorizer,
-                store: control
+                store: control,
+                serviceDID: Self.serviceDID
             )
             let inviteService = SignupInviteService(
                 secret: try SignupSecret(Data(repeating: 0x6F, count: 32))

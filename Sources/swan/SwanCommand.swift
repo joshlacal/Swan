@@ -5054,7 +5054,8 @@ extension SwanCommand {
                         accountControlStore: controlDatabase,
                         legacySessions: legacySessionXRPC?.sessions
                     ),
-                    store: controlDatabase
+                    store: controlDatabase,
+                    serviceDID: SwanServiceIdentity(publicURL: baseURL).did
                 )
                 let xrpcPipethrough: SwanXRPCPipethroughServer?
                 if disableAppViewProxy {

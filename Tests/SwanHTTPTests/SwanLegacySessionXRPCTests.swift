@@ -90,7 +90,8 @@ final class SwanLegacySessionXRPCTests: XCTestCase {
         if enableActorPreferences {
             actorPreferencesXRPC = SwanActorPreferencesXRPCServer(
                 authorizer: DummyActorPreferencesAuthorizer(),
-                store: database
+                store: database,
+                serviceDID: SwanServiceIdentity(publicURL: URL(string: "https://pds.swan.example")!).did
             )
         } else {
             actorPreferencesXRPC = nil

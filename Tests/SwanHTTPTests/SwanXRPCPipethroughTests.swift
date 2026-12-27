@@ -1620,7 +1620,8 @@ final class SwanXRPCPipethroughTests: XCTestCase, @unchecked Sendable {
                             .accountOAuthForTesting(subject: Self.did, scopes: Self.realisticClientScopes)
                         )
                     ),
-                    store: control
+                    store: control,
+                    serviceDID: SwanServiceIdentity(publicURL: URL(string: "http://127.0.0.1:3000")!).did
                 ),
                 // Anonymous: the pipethrough authorizer refuses everything.
                 xrpcPipethrough: try makeCapability(
@@ -1719,7 +1720,8 @@ final class SwanXRPCPipethroughTests: XCTestCase, @unchecked Sendable {
                             .accountOAuthForTesting(subject: Self.did, scopes: Self.realisticClientScopes)
                         )
                     ),
-                    store: control
+                    store: control,
+                    serviceDID: SwanServiceIdentity(publicURL: URL(string: "http://127.0.0.1:3000")!).did
                 ),
                 // The attacker's document resolves, so a fail-open route
                 // really would reach the sender rather than stalling at a
