@@ -115,15 +115,16 @@
 
   let heading = $state<HTMLHeadingElement>();
 
-  function handleSelectSection(sectionId: NavigationSection) {
+  function handleSelectSection(sectionId: NavigationSection, focus: 'heading' | 'picker' = 'heading') {
     if (sectionId !== sectionFromUrl()) window.location.hash = sectionId;
-    return showSection(sectionId);
+    return showSection(sectionId, focus);
   }
 
-  async function showSection(sectionId: NavigationSection) {
+  async function showSection(sectionId: NavigationSection, focus: 'heading' | 'picker' = 'heading') {
     portal.selectTab(sectionId);
     await tick();
-    heading?.focus({ preventScroll: true });
+    // Native select typeahead can emit several changes before the user finishes typing.
+    if (focus === 'heading') heading?.focus({ preventScroll: true });
     window.scrollTo({ top: 0 });
   }
 </script>
@@ -243,7 +244,7 @@
         aria-label="Account section"
         class="select w-full md:hidden"
         value={$portal.activeTab}
-        onchange={(event) => handleSelectSection(event.currentTarget.value as NavigationSection)}
+        onchange={(event) => handleSelectSection(event.currentTarget.value as NavigationSection, 'picker')}
       >
         {#each SECTIONS as section}
           <option value={section.id}>{section.label}</option>
