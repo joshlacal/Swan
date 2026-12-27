@@ -204,7 +204,7 @@
             bind:this={totpInput}
             type="text"
             inputmode="numeric"
-            pattern="[0-9]{6}"
+            pattern={'[0-9]{6}'}
             maxlength="6"
             placeholder="123456"
             class="input w-full font-mono text-center text-lg tracking-widest"
