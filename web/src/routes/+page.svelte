@@ -125,7 +125,15 @@
     await tick();
     // Native select typeahead can emit several changes before the user finishes typing.
     if (focus === 'heading') heading?.focus({ preventScroll: true });
-    window.scrollTo({ top: 0 });
+    // With enlarged text or a short viewport the header can push the
+    // focused picker or heading below the fold even at the top of the page.
+    const target = focus === 'heading' ? heading : document.activeElement;
+    if (target && (target === heading || target instanceof HTMLSelectElement)
+      && target.getBoundingClientRect().bottom + window.scrollY > window.innerHeight) {
+      target.scrollIntoView({ block: 'center' });
+    } else {
+      window.scrollTo({ top: 0 });
+    }
   }
 </script>
 
