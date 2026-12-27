@@ -291,10 +291,311 @@ final class SwanAccountPortalMFARuntimeTests: XCTestCase {
         }
     }
 
+    func testMFAStepUpAndTOTPVerifyRoutesEnforceLoginAdmissionRateLimit() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "SwanAccountPortalMFARuntimeTests-ratelimit-\(UUID().uuidString)")
+        let database = try await SQLiteControlDatabase(dataDirectory: root)
+        defer {
+            Task {
+                try? await database.close()
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+        let did = "did:plc:abcdefghijklmnopqrstuvwx"
+        let now = Date(timeIntervalSince1970: 60)
+        _ = try await database.createAccount(
+            try AccountControlRegistration(
+                did: did,
+                canonicalHandle: "mfa-throttle.example",
+                passwordVerifier: "$argon2id$v=19$m=65536,t=2,p=1$initialsalt$initial-precomputed-verifier",
+                signingKey: try .init(purpose: .signing, generation: 1),
+                rotationKey: try .init(purpose: .rotation, generation: 1),
+                createdAt: now.addingTimeInterval(-30)
+            )
+        )
+        let storedAccount = try await database.account(did: did)
+        let account = try XCTUnwrap(storedAccount)
+        let sessions = SwanManagementSessionRuntime(
+            store: database,
+            preAuthStore: database,
+            csrfStore: database,
+            preAuthSessionCoordinator: database
+        )
+        let factorTokens = FactorTokenService(store: database)
+        let runtime = try SwanAccountPortalMFARuntime(
+            factors: database,
+            totpSecrets: database,
+            replayStore: database,
+            recoveryStore: database,
+            webAuthnCredentials: database,
+            webAuthnChallenges: database,
+            webAuthnEnrollmentStore: database,
+            factorTokens: factorTokens,
+            accountKEK: Data(repeating: 0x4B, count: 32),
+            accountKEKID: "primary",
+            relyingPartyID: "swan.example",
+            origin: "https://swan.example"
+        )
+        let admission = AccountLoginAdmissionService(
+            store: database,
+            key: try AccountLoginAdmissionKey(Data(repeating: 0x5A, count: 32)),
+            policy: try AccountLoginAdmissionPolicy(
+                handleAttempts: 20,
+                directPeerAttempts: 20,
+                pairAttempts: 2
+            )
+        )
+        let service = SwanAccountPortalService(
+            accountDirectory: AdmissionEnforcingPortalDirectory(account: account, admission: admission),
+            factors: database,
+            mfa: runtime,
+            factorTokens: factorTokens,
+            sessions: sessions
+        )
+
+        let secretBase32 = "GEZDGNBVGY3TQOJQ"
+        let secret = try TOTPAuthenticator.decodeBase32(secretBase32)
+        let validCode = try TOTPAuthenticator.code(secret: secret, counter: 2)
+        let wrongCode = validCode == "000000" ? "111111" : "000000"
+
+        // 1. Pending TOTP enrollment verification (`factors/totp/verify`) must
+        //    rate-limit repeated guesses before reaching verifyTOTPEnrollment.
+        let steppedUpSession = try await sessions.issue(
+            accountDID: did,
+            strength: .stepUpPassword(verifiedAt: now),
+            now: now
+        )
+        _ = try await runtime.mutate(
+            path: "factors/totp",
+            accountDID: did,
+            sessionID: steppedUpSession.metadata.sessionID.rawValue,
+            strength: steppedUpSession.metadata.strength,
+            payload: try JSONSerialization.data(withJSONObject: [
+                "kind": "totp",
+                "factorID": "totp-pending",
+                "label": "Authenticator",
+                "secret": secretBase32
+            ]),
+            now: now
+        )
+        let wrongVerifyPayload = try JSONSerialization.data(withJSONObject: [
+            "factorID": "totp-pending",
+            "code": wrongCode
+        ])
+        let validVerifyPayload = try JSONSerialization.data(withJSONObject: [
+            "factorID": "totp-pending",
+            "code": validCode
+        ])
+        let verifyPeer = "198.51.100.10"
+        for _ in 0 ..< 2 {
+            do {
+                _ = try await service.mutate(
+                    path: "factors/totp/verify",
+                    context: .init(
+                        sessionID: steppedUpSession.sessionValue,
+                        accountDID: did,
+                        strength: steppedUpSession.metadata.strength,
+                        directPeer: verifyPeer
+                    ),
+                    payload: wrongVerifyPayload,
+                    now: now
+                )
+                XCTFail("wrong TOTP enrollment code must be rejected")
+            } catch let error as SwanAccountPortalServiceError {
+                XCTAssertEqual(error, .forbidden)
+            }
+        }
+        do {
+            _ = try await service.mutate(
+                path: "factors/totp/verify",
+                context: .init(
+                    sessionID: steppedUpSession.sessionValue,
+                    accountDID: did,
+                    strength: steppedUpSession.metadata.strength,
+                    directPeer: verifyPeer
+                ),
+                payload: validVerifyPayload,
+                now: now
+            )
+            XCTFail("throttled factors/totp/verify must be rejected with rateLimited before reaching verification")
+        } catch let error as SwanAccountPortalServiceError {
+            XCTAssertEqual(error, .rateLimited)
+        }
+        let stillPending = try await database.listFactors(accountDID: did, now: now)
+        XCTAssertTrue(stillPending.isEmpty, "throttled enrollment verification must not activate the factor")
+
+        // Activate the TOTP factor from a distinct peer so we can test step-up and factors/login.
+        _ = try await service.mutate(
+            path: "factors/totp/verify",
+            context: .init(
+                sessionID: steppedUpSession.sessionValue,
+                accountDID: did,
+                strength: steppedUpSession.metadata.strength,
+                directPeer: "198.51.100.11"
+            ),
+            payload: validVerifyPayload,
+            now: now
+        )
+
+        let passwordSession = try await sessions.issue(
+            accountDID: did,
+            strength: .password,
+            now: now
+        )
+        let wrongStepUpPayload = try JSONSerialization.data(withJSONObject: [
+            "kind": "totp",
+            "factorID": "totp-pending",
+            "code": wrongCode
+        ])
+        let validStepUpPayload = try JSONSerialization.data(withJSONObject: [
+            "kind": "totp",
+            "factorID": "totp-pending",
+            "code": validCode
+        ])
+
+        // 2. `step-up`, `factors/step-up`, and `factors/login` must all enforce
+        //    login admission throttling before MFA verification.
+        let throttledRoutes: [(path: String, peer: String)] = [
+            ("step-up", "198.51.100.20"),
+            ("factors/step-up", "198.51.100.21"),
+            ("factors/login", "198.51.100.22"),
+        ]
+        for route in throttledRoutes {
+            for _ in 0 ..< 2 {
+                do {
+                    _ = try await service.mutate(
+                        path: route.path,
+                        context: .init(
+                            sessionID: passwordSession.sessionValue,
+                            accountDID: did,
+                            strength: .password,
+                            directPeer: route.peer
+                        ),
+                        payload: wrongStepUpPayload,
+                        now: now
+                    )
+                    XCTFail("wrong TOTP code on \(route.path) must be rejected")
+                } catch let error as SwanAccountPortalServiceError {
+                    XCTAssertEqual(error, .forbidden, "unexpected error on \(route.path)")
+                }
+            }
+            do {
+                _ = try await service.mutate(
+                    path: route.path,
+                    context: .init(
+                        sessionID: passwordSession.sessionValue,
+                        accountDID: did,
+                        strength: .password,
+                        directPeer: route.peer
+                    ),
+                    payload: validStepUpPayload,
+                    now: now
+                )
+                XCTFail("throttled \(route.path) must return rateLimited before reaching TOTP verification")
+            } catch let error as SwanAccountPortalServiceError {
+                XCTAssertEqual(error, .rateLimited, "expected rateLimited on \(route.path)")
+            }
+        }
+    }
+
+    func testMFAStepUpAndTOTPVerifyRoutesFailClosedWhenDirectPeerIsAbsent() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "SwanAccountPortalMFARuntimeTests-nilpeer-\(UUID().uuidString)")
+        let database = try await SQLiteControlDatabase(dataDirectory: root)
+        defer {
+            Task {
+                try? await database.close()
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+        let did = "did:plc:abcdefghijklmnopqrstuvwx"
+        let now = Date(timeIntervalSince1970: 60)
+        _ = try await database.createAccount(
+            try AccountControlRegistration(
+                did: did,
+                canonicalHandle: "mfa-nilpeer.example",
+                passwordVerifier: "$argon2id$v=19$m=65536,t=2,p=1$initialsalt$initial-precomputed-verifier",
+                signingKey: try .init(purpose: .signing, generation: 1),
+                rotationKey: try .init(purpose: .rotation, generation: 1),
+                createdAt: now.addingTimeInterval(-30)
+            )
+        )
+        let storedAccount = try await database.account(did: did)
+        let account = try XCTUnwrap(storedAccount)
+        let sessions = SwanManagementSessionRuntime(
+            store: database,
+            preAuthStore: database,
+            csrfStore: database,
+            preAuthSessionCoordinator: database
+        )
+        let factorTokens = FactorTokenService(store: database)
+        let runtime = try SwanAccountPortalMFARuntime(
+            factors: database,
+            totpSecrets: database,
+            replayStore: database,
+            recoveryStore: database,
+            webAuthnCredentials: database,
+            webAuthnChallenges: database,
+            webAuthnEnrollmentStore: database,
+            factorTokens: factorTokens,
+            accountKEK: Data(repeating: 0x4B, count: 32),
+            accountKEKID: "primary",
+            relyingPartyID: "swan.example",
+            origin: "https://swan.example"
+        )
+        let admission = AccountLoginAdmissionService(
+            store: database,
+            key: try AccountLoginAdmissionKey(Data(repeating: 0x5B, count: 32))
+        )
+        let service = SwanAccountPortalService(
+            accountDirectory: AdmissionEnforcingPortalDirectory(account: account, admission: admission),
+            factors: database,
+            mfa: runtime,
+            factorTokens: factorTokens,
+            sessions: sessions
+        )
+        let issued = try await sessions.issue(
+            accountDID: did,
+            strength: .stepUpPassword(verifiedAt: now),
+            now: now
+        )
+        let payload = Data(#"{"kind":"totp","factorID":"totp-1","code":"123456"}"#.utf8)
+        for path in ["step-up", "factors/step-up", "factors/totp/verify", "factors/login"] {
+            do {
+                _ = try await service.mutate(
+                    path: path,
+                    context: .init(
+                        sessionID: issued.sessionValue,
+                        accountDID: did,
+                        strength: issued.metadata.strength,
+                        directPeer: nil
+                    ),
+                    payload: payload,
+                    now: now
+                )
+                XCTFail("\(path) must fail closed when directPeer is nil")
+            } catch let error as SwanAccountPortalServiceError {
+                XCTAssertEqual(error, .unavailable, "expected unavailable on \(path)")
+            }
+        }
+    }
+
     private func decodeBase64URL(_ value: String) throws -> Data {
         var base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
         return try XCTUnwrap(Data(base64Encoded: base64))
+    }
+}
+
+private struct AdmissionEnforcingPortalDirectory: SwanAccountPortalLoginAdmissionDirectory {
+    let account: AccountControlAccount
+    let admission: AccountLoginAdmissionService
+
+    func account(did: String) async throws -> AccountControlAccount? { did == account.did ? account : nil }
+    func resolve(handle: String) async throws -> AccountControlAccount? { handle == account.canonicalHandle ? account : nil }
+    func authenticateForLogin(handle: String, password: String, now: Date) async throws -> AccountLoginAuthenticationOutcome { .rejected }
+    func admitLogin(handle: String, directPeer: String, now: Date) async throws -> AccountLoginAdmissionDecision {
+        try await admission.admit(handle: handle, directPeer: directPeer, now: now)
     }
 }
 
