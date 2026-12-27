@@ -10,6 +10,7 @@
     type NavigationSection
   } from '$lib/stores/portal';
   import { modals } from '$lib/stores/modals';
+  import { stepup } from '$lib/stores/stepup';
   import { toasts } from '$lib/stores/toasts';
 
   // Section Views
@@ -42,6 +43,20 @@
   let password = $state('');
   let signingIn = $state(false);
   let loginError = $state('');
+  let handleInput = $state<HTMLInputElement>();
+  let hadAccount = false;
+
+  // A refresh can expire the session while a dialog owns keyboard focus.
+  // Clear the stack before another account can mount its dialog controllers.
+  $effect(() => {
+    const signedIn = Boolean($portal.snapshot);
+    if (hadAccount && !signedIn) {
+      stepup.cancelStepUp();
+      modals.closeAll();
+      void tick().then(() => handleInput?.focus());
+    }
+    hadAccount = signedIn;
+  });
 
   const currentSection = $derived(
     SECTIONS.find((s) => s.id === $portal.activeTab) ?? SECTIONS[0]
@@ -175,6 +190,7 @@
             <input
               id="handle"
               class="input w-full"
+              bind:this={handleInput}
               bind:value={handle}
               autocomplete="username"
               autocapitalize="none"
@@ -318,45 +334,46 @@
   </div>
 {/if}
 
-<!-- Modal Dialog Controller Mounts -->
-<StepUpModal />
+{#if $portal.snapshot}
+  <StepUpModal />
 
-<AppPasswordModal
-  isOpen={$modals.active?.type === 'app-password' || $modals.active?.type === 'app-password-create' || modals.isOpen('app-password')}
-  onClose={() => modals.close('app-password')}
-/>
+  <AppPasswordModal
+    isOpen={$modals.active?.type === 'app-password' || $modals.active?.type === 'app-password-create' || modals.isOpen('app-password')}
+    onClose={() => modals.close('app-password')}
+  />
 
-<PasskeyEnrollModal
-  isOpen={$modals.active?.type === 'passkey-enroll' || modals.isOpen('passkey-enroll')}
-  onClose={() => modals.close('passkey-enroll')}
-/>
+  <PasskeyEnrollModal
+    isOpen={$modals.active?.type === 'passkey-enroll' || modals.isOpen('passkey-enroll')}
+    onClose={() => modals.close('passkey-enroll')}
+  />
 
-<TotpEnrollModal
-  isOpen={$modals.active?.type === 'totp-enroll' || modals.isOpen('totp-enroll')}
-  onClose={() => modals.close('totp-enroll')}
-/>
+  <TotpEnrollModal
+    isOpen={$modals.active?.type === 'totp-enroll' || modals.isOpen('totp-enroll')}
+    onClose={() => modals.close('totp-enroll')}
+  />
 
-<RecoveryRotateModal
-  isOpen={$modals.active?.type === 'recovery-rotate' || modals.isOpen('recovery-rotate')}
-  onClose={() => modals.close('recovery-rotate')}
-/>
+  <RecoveryRotateModal
+    isOpen={$modals.active?.type === 'recovery-rotate' || modals.isOpen('recovery-rotate')}
+    onClose={() => modals.close('recovery-rotate')}
+  />
 
-<DidWebModal
-  isOpen={$modals.active?.type === 'did-web' || modals.isOpen('did-web')}
-  initialMode={$modals.active?.payload?.mode ?? $modals.active?.payload?.initialMode ?? 'new'}
-  onClose={() => modals.close('did-web')}
-/>
+  <DidWebModal
+    isOpen={$modals.active?.type === 'did-web' || modals.isOpen('did-web')}
+    initialMode={$modals.active?.payload?.mode ?? $modals.active?.payload?.initialMode ?? 'new'}
+    onClose={() => modals.close('did-web')}
+  />
 
-<ExportModal
-  isOpen={$modals.active?.type === 'export' || modals.isOpen('export')}
-  onClose={() => modals.close('export')}
-/>
+  <ExportModal
+    isOpen={$modals.active?.type === 'export' || modals.isOpen('export')}
+    onClose={() => modals.close('export')}
+  />
 
-<LifecycleModal
-  isOpen={$modals.active?.type === 'lifecycle-deactivate' || $modals.active?.type === 'lifecycle-delete' || $modals.active?.type === 'lifecycle' || modals.isOpen('lifecycle-deactivate') || modals.isOpen('lifecycle-delete')}
-  mode={$modals.active?.type === 'lifecycle-delete' || $modals.active?.payload?.mode === 'delete' ? 'delete' : 'deactivate'}
-  onClose={() => modals.close()}
-/>
+  <LifecycleModal
+    isOpen={$modals.active?.type === 'lifecycle-deactivate' || $modals.active?.type === 'lifecycle-delete' || $modals.active?.type === 'lifecycle' || modals.isOpen('lifecycle-deactivate') || modals.isOpen('lifecycle-delete')}
+    mode={$modals.active?.type === 'lifecycle-delete' || $modals.active?.payload?.mode === 'delete' ? 'delete' : 'deactivate'}
+    onClose={() => modals.close()}
+  />
+{/if}
 
 <!-- Toast Notifications Mount -->
 <ToastContainer position="bottom-right" />

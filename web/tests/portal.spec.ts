@@ -231,6 +231,58 @@ test.describe('account settings using fixture snapshots', () => {
     await expect(page.getByRole('alert')).toHaveCount(0);
   });
 
+  for (const action of ['Add app password', 'Export data']) {
+    test(`expired refresh dismisses ${action} and returns keyboard focus to sign-in`, async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.route('**/account/api/portal', route => route.fulfill({ json: snapshot }));
+      await page.route('**/account/api/export', route => route.fulfill({ json: { export: { status: 'none' } } }));
+      await page.route('**/account/api/login', route => route.fulfill({ json: { csrf: 'fixture', snapshot } }));
+      await page.goto('/account');
+      const opener = page.getByRole('button', { name: action, exact: true });
+      await expect(opener).toBeVisible();
+
+      // The account remains interactive while the refresh is in flight.
+      let expire!: () => void;
+      const pending = new Promise<void>(resolve => { expire = resolve; });
+      await page.route('**/account/api/portal', async route => {
+        await pending;
+        await route.fulfill({ status: 401, json: { code: 'authentication_required' } });
+      }, { times: 1 });
+      const refresh = page.waitForRequest('**/account/api/portal');
+      await page.getByRole('button', { name: 'Refresh data' }).click();
+      await refresh;
+      await opener.click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toBeVisible();
+      if (action === 'Add app password') {
+        await page.route('**/account/api/app-passwords', route =>
+          route.fulfill({ status: 403, json: { code: 'step_up_required' } }));
+        const name = dialog.getByRole('textbox');
+        await name.fill('Reader on phone');
+        await name.press('Enter');
+        await expect(page.getByRole('dialog', { name: 'Confirm identity' })).toBeVisible();
+      }
+      expire();
+
+      const handle = page.getByLabel('Handle or DID');
+      await expect(handle).toBeVisible();
+      await expect(dialog).toHaveCount(0);
+      await expect(page.locator('body')).not.toHaveCSS('overflow', 'hidden');
+      await expect(handle).toBeFocused();
+      await handle.fill(account.handle);
+      await page.keyboard.press('Tab');
+      await expect(page.getByLabel('Password', { exact: true })).toBeFocused();
+      await page.keyboard.type('fixture');
+      await page.keyboard.press('Enter');
+      await expect(opener).toBeVisible();
+      await expect(dialog).toHaveCount(0);
+      if (action === 'Add app password') {
+        await opener.click();
+        await expect(dialog.getByRole('textbox')).toHaveValue('');
+      }
+    });
+  }
+
   test('sign-in fields are named and do not capitalize handles on phones', async ({ page }) => {
     await page.route('**/account/api/portal', (route) => route.fulfill({
       status: 401, json: { code: 'authentication_required' }
