@@ -59,8 +59,8 @@
       });
 
       stage = 'ready';
-    } catch (err: any) {
-      error = err.message || 'Failed to initialize TOTP enrollment.';
+    } catch (err: unknown) {
+      error = (err as { message?: string })?.message || 'Failed to initialize TOTP enrollment.';
     }
   }
 
@@ -87,9 +87,9 @@
       } catch {
         // Non-blocking snapshot refresh
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       stage = 'ready';
-      error = err.message || 'Invalid confirmation code. Check your authenticator time and try again.';
+      error = (err as { message?: string })?.message || 'Invalid confirmation code. Check your authenticator time and try again.';
       verificationCode = '';
     }
   }

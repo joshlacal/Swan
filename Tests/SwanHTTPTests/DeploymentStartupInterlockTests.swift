@@ -267,6 +267,84 @@ final class DeploymentStartupInterlockTests: XCTestCase {
         )
     }
 
+    func testInboundMigrationPLCLaboratoryIsRefusedOnAPubliclyReachableOriginAndPermittedInLab() throws {
+        XCTAssertThrowsError(
+            try SwanCommand.Serve.requireInboundMigrationPLCLaboratoryStaysOffPublicOrigins(
+                inboundMigrationPLCLaboratory: true,
+                publicURL: try Self.url("https://swan.catbird.blue")
+            )
+        ) { error in
+            let validation = error as? ValidationError
+            XCTAssertNotNil(validation, "\(error)")
+            XCTAssertTrue(
+                validation?.message.contains("--inbound-migration-plc-laboratory") ?? false,
+                validation?.message ?? "\(error)"
+            )
+            XCTAssertTrue(
+                validation?.message.contains("--public-url") ?? false,
+                validation?.message ?? "\(error)"
+            )
+        }
+        for allowed in [
+            "https://swan.test",
+            "https://swan.example",
+            "http://127.0.0.1:3000",
+        ] {
+            XCTAssertNoThrow(
+                try SwanCommand.Serve.requireInboundMigrationPLCLaboratoryStaysOffPublicOrigins(
+                    inboundMigrationPLCLaboratory: true,
+                    publicURL: try Self.url(allowed)
+                ),
+                allowed
+            )
+        }
+        XCTAssertNoThrow(
+            try SwanCommand.Serve.requireInboundMigrationPLCLaboratoryStaysOffPublicOrigins(
+                inboundMigrationPLCLaboratory: false,
+                publicURL: try Self.url("https://swan.catbird.blue")
+            )
+        )
+    }
+
+    func testManagementDeletionPLCLaboratoryIsRefusedOnAPubliclyReachableOriginAndPermittedInLab() throws {
+        XCTAssertThrowsError(
+            try SwanCommand.Serve.requireManagementDeletionPLCLaboratoryStaysOffPublicOrigins(
+                managementDeletionPLCLaboratory: true,
+                publicURL: try Self.url("https://swan.catbird.blue")
+            )
+        ) { error in
+            let validation = error as? ValidationError
+            XCTAssertNotNil(validation, "\(error)")
+            XCTAssertTrue(
+                validation?.message.contains("--management-deletion-plc-laboratory") ?? false,
+                validation?.message ?? "\(error)"
+            )
+            XCTAssertTrue(
+                validation?.message.contains("--public-url") ?? false,
+                validation?.message ?? "\(error)"
+            )
+        }
+        for allowed in [
+            "https://swan.test",
+            "https://swan.example",
+            "http://127.0.0.1:3000",
+        ] {
+            XCTAssertNoThrow(
+                try SwanCommand.Serve.requireManagementDeletionPLCLaboratoryStaysOffPublicOrigins(
+                    managementDeletionPLCLaboratory: true,
+                    publicURL: try Self.url(allowed)
+                ),
+                allowed
+            )
+        }
+        XCTAssertNoThrow(
+            try SwanCommand.Serve.requireManagementDeletionPLCLaboratoryStaysOffPublicOrigins(
+                managementDeletionPLCLaboratory: false,
+                publicURL: try Self.url("https://swan.catbird.blue")
+            )
+        )
+    }
+
     // MARK: - F13: an advertised endpoint must have a route
 
     /// The no-op half. Every profile artifact that ships resolves to a surface

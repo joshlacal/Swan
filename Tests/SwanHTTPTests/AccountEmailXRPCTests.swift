@@ -263,7 +263,10 @@ final class AccountEmailXRPCTests: XCTestCase, @unchecked Sendable {
 
     func testAuthenticatedConfirmationUsesExactGeneratedPathsAndOAuthSubject() async throws {
         let authorizer = EmailAuthorizer(
-            result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+            result: .success(.accountOAuthForTesting(
+                subject: Self.did,
+                scopes: ["atproto", "account:email?action=manage"]
+            ))
         )
         let recovery = EmailRecovery()
         let limiter = EmailRateLimiter()
@@ -365,6 +368,109 @@ final class AccountEmailXRPCTests: XCTestCase, @unchecked Sendable {
                     #"DPoP error="use_dpop_nonce""#
                 )
             }
+        }
+    }
+
+    func testMinimalATProtoScopeIsDeniedOnEmailConfirmationRoutesAndLogsScopeDenied() async throws {
+        let authorizer = EmailAuthorizer(
+            result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+        )
+        let recovery = EmailRecovery()
+        let limiter = EmailRateLimiter()
+        let logCapture = EmailScopeLogCapture()
+        let app = makeServer(
+            authorizer: authorizer,
+            recovery: recovery,
+            limiter: limiter
+        ).buildApplication(logger: logCapture.makeLogger(label: "AccountEmailXRPCTests.scope-denied"))
+
+        try await app.test(.live) { client in
+            try await client.execute(
+                uri: "/xrpc/\(ComAtprotoServerRequestEmailConfirmation.typeIdentifier)",
+                method: .post
+            ) { response in
+                self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                let rendered = String(decoding: response.body.readableBytesView, as: UTF8.self)
+                XCTAssertFalse(rendered.contains("account:email"))
+                XCTAssertFalse(rendered.contains("manage"))
+            }
+            try await client.execute(
+                uri: "/xrpc/\(ComAtprotoServerConfirmEmail.typeIdentifier)",
+                method: .post,
+                headers: self.jsonHeaders(),
+                body: ByteBuffer(
+                    string: #"{"email":"alice@example.com","token":"\#(Self.token)"}"#
+                )
+            ) { response in
+                self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                let rendered = String(decoding: response.body.readableBytesView, as: UTF8.self)
+                XCTAssertFalse(rendered.contains("account:email"))
+                XCTAssertFalse(rendered.contains("manage"))
+            }
+        }
+
+        let authCalls = await authorizer.snapshot()
+        XCTAssertEqual(authCalls.count, 2)
+        let recoveryCalls = await recovery.snapshot()
+        let rateCalls = await limiter.snapshot()
+        XCTAssertTrue(recoveryCalls.isEmpty)
+        XCTAssertTrue(rateCalls.isEmpty)
+
+        let denials = logCapture.scopeDeniedEntries()
+        XCTAssertEqual(denials.count, 2)
+        XCTAssertEqual(denials[0].level, .info)
+        XCTAssertEqual(denials[0].route, "/xrpc/com.atproto.server.requestEmailConfirmation")
+        XCTAssertEqual(denials[0].needed, "account:email?action=manage")
+        XCTAssertEqual(denials[1].level, .info)
+        XCTAssertEqual(denials[1].route, "/xrpc/com.atproto.server.confirmEmail")
+        XCTAssertEqual(denials[1].needed, "account:email?action=manage")
+    }
+
+    func testReadOnlyEmailAndTransitionScopesAreDeniedOnEmailConfirmationRoutes() async throws {
+        let disallowedScopeSets: [Set<String>] = [
+            ["atproto", "transition:email"],
+            ["atproto", "account:email?action=read"],
+            ["atproto", "transition:generic"],
+        ]
+        for scopes in disallowedScopeSets {
+            let authorizer = EmailAuthorizer(
+                result: .success(.accountOAuthForTesting(subject: Self.did, scopes: scopes))
+            )
+            let recovery = EmailRecovery()
+            let limiter = EmailRateLimiter()
+            let logCapture = EmailScopeLogCapture()
+            let app = makeServer(
+                authorizer: authorizer,
+                recovery: recovery,
+                limiter: limiter
+            ).buildApplication(logger: logCapture.makeLogger(label: "AccountEmailXRPCTests.disallowed"))
+
+            try await app.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/\(ComAtprotoServerRequestEmailConfirmation.typeIdentifier)",
+                    method: .post
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+                try await client.execute(
+                    uri: "/xrpc/\(ComAtprotoServerConfirmEmail.typeIdentifier)",
+                    method: .post,
+                    headers: self.jsonHeaders(),
+                    body: ByteBuffer(
+                        string: #"{"email":"alice@example.com","token":"\#(Self.token)"}"#
+                    )
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+            }
+
+            let recoveryCalls = await recovery.snapshot()
+            let rateCalls = await limiter.snapshot()
+            XCTAssertTrue(recoveryCalls.isEmpty, "unexpected recovery call for scopes \(scopes)")
+            XCTAssertTrue(rateCalls.isEmpty, "unexpected rate limit call for scopes \(scopes)")
+            let denials = logCapture.scopeDeniedEntries()
+            XCTAssertEqual(denials.count, 2, "expected scope denied logs for scopes \(scopes)")
+            XCTAssertTrue(denials.allSatisfy { $0.needed == "account:email?action=manage" })
         }
     }
 
@@ -1074,5 +1180,56 @@ private actor EmailRateLimiter: SwanAccountEmailXRPCRateLimiting {
 
     func snapshot() -> [SwanAccountEmailRateLimitRequest] {
         calls
+    }
+}
+
+private final class EmailScopeLogCapture: @unchecked Sendable {
+    struct Entry: Sendable, Equatable {
+        let level: Logger.Level
+        let message: String
+        let route: String?
+        let needed: String?
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    func record(_ entry: Entry) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.append(entry)
+    }
+
+    func scopeDeniedEntries() -> [Entry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.filter { $0.message == "scope denied" }
+    }
+
+    func makeLogger(label: String) -> Logger {
+        Logger(label: label) { _ in
+            Handler(capture: self)
+        }
+    }
+
+    private struct Handler: LogHandler {
+        let capture: EmailScopeLogCapture
+        var metadata: Logger.Metadata = [:]
+        var logLevel: Logger.Level = .trace
+
+        subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+            get { metadata[key] }
+            set { metadata[key] = newValue }
+        }
+
+        func log(event: LogEvent) {
+            let merged = self.metadata.merging(event.metadata ?? [:]) { _, new in new }
+            capture.record(.init(
+                level: event.level,
+                message: event.message.description,
+                route: merged["route"]?.description,
+                needed: merged["needed"]?.description
+            ))
+        }
     }
 }

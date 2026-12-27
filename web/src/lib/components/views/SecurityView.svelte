@@ -18,8 +18,8 @@
       toasts.success('Passkey factor revoked.');
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
-    } catch (err: any) {
-      toasts.error(err.message || 'Failed to revoke passkey.');
+    } catch (err: unknown) {
+      toasts.error((err as { message?: string })?.message || 'Failed to revoke passkey.');
     } finally {
       revokingId = null;
     }
@@ -32,8 +32,8 @@
       toasts.success('Authenticator app factor revoked.');
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
-    } catch (err: any) {
-      toasts.error(err.message || 'Failed to revoke TOTP factor.');
+    } catch (err: unknown) {
+      toasts.error((err as { message?: string })?.message || 'Failed to revoke TOTP factor.');
     } finally {
       revokingId = null;
     }
@@ -63,8 +63,8 @@
       } else {
         toasts.warning(result.message);
       }
-    } catch (err: any) {
-      toasts.error(err.message || 'Failed to change password.');
+    } catch (err: unknown) {
+      toasts.error((err as { message?: string })?.message || 'Failed to change password.');
     } finally {
       changingPassword = false;
     }

@@ -37,9 +37,9 @@ describe('Tier 5 Adversarial - Suite 04: Step-Up Concurrency, Replay Defense & S
    * Resolving with a valid receipt token must replay all 100 mutations simultaneously.
    */
   it('T5-ST-01: 100-Request Simultaneous 403 Storm Coalescing', async () => {
-    let stepUpOpenCount = 0;
+    let _stepUpOpenCount = 0;
     stepup.subscribe((s) => {
-      if (s.isOpen) stepUpOpenCount++;
+      if (s.isOpen) _stepUpOpenCount++;
     });
 
     // 100 simultaneous mutations
@@ -57,7 +57,7 @@ describe('Tier 5 Adversarial - Suite 04: Step-Up Concurrency, Replay Defense & S
     expect(modals.isOpen('step-up')).toBe(true);
 
     // Issue valid single-use receipt for replay
-    const session = backend.getSession(currentSessionToken)!;
+    const _session = backend.getSession(currentSessionToken)!;
     // For 100 requests replaying simultaneously, simulate session elevation so all succeed
     backend.elevateSession(currentSessionToken, 'stepUpPassword');
 
@@ -175,7 +175,7 @@ describe('Tier 5 Adversarial - Suite 04: Step-Up Concurrency, Replay Defense & S
    */
   it('T5-ST-05: Replay Infinite Loop Defense', async () => {
     let handlerCallCount = 0;
-    setStepUpHandler(async (ctx) => {
+    setStepUpHandler(async (_ctx) => {
       handlerCallCount++;
       return 'invalid_expired_receipt';
     });

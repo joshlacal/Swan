@@ -63,8 +63,8 @@
       reservation = res;
       stage = 'verify';
       toasts.info('Domain reserved. Complete DNS or HTTPS verification.');
-    } catch (err: any) {
-      error = err.message || 'Failed to reserve custom domain.';
+    } catch (err: unknown) {
+      error = (err as { message?: string })?.message || 'Failed to reserve custom domain.';
     } finally {
       busy = false;
     }
@@ -89,8 +89,8 @@
       } catch {
         // Non-blocking snapshot refresh
       }
-    } catch (err: any) {
-      error = err.message || 'Verification failed. Ensure DNS TXT or did.json is reachable.';
+    } catch (err: unknown) {
+      error = (err as { message?: string })?.message || 'Verification failed. Ensure DNS TXT or did.json is reachable.';
     } finally {
       busy = false;
     }
@@ -128,8 +128,8 @@
       } catch {
         // Non-blocking snapshot refresh
       }
-    } catch (err: any) {
-      error = err.message || 'Failed to rotate custom domain identity.';
+    } catch (err: unknown) {
+      error = (err as { message?: string })?.message || 'Failed to rotate custom domain identity.';
     } finally {
       busy = false;
     }
@@ -151,8 +151,8 @@
       } catch {
         // Non-blocking snapshot refresh
       }
-    } catch (err: any) {
-      error = err.message || 'Failed to remove custom domain identity.';
+    } catch (err: unknown) {
+      error = (err as { message?: string })?.message || 'Failed to remove custom domain identity.';
     } finally {
       busy = false;
     }

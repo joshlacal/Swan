@@ -578,10 +578,55 @@ mutate_and_require_rejection \
 
 rg -Fq -- \
   'COPY Swan/Scripts/project-corruption-recovery-witness.py /usr/local/bin/swan-project-corruption-recovery-witness' \
-  Dockerfile || fail 'runtime image must install the corruption witness projector'
+  Dockerfile || fail 'interop-runtime image must install the corruption witness projector'
 rg -Fq -- '/usr/local/bin/swan-project-corruption-recovery-witness' \
   Scripts/run-reference-member-dynamic-delegation-acceptance.sh \
   || fail 'corruption recovery must invoke the installed witness projector'
+rg -Fq -- 'interop_runtime_image=' \
+  Scripts/run-reference-member-dynamic-delegation-acceptance.sh \
+  || fail 'dynamic delegation acceptance runner must resolve the interop-runtime image'
+
+mutate_and_require_rejection \
+  missing-swan-cap-drop \
+  $'    cap_drop:\n      - ALL\n' \
+  '' \
+  'Swan runtime must drop all capabilities'
+
+mutate_and_require_rejection \
+  missing-swan-no-new-privileges \
+  $'    security_opt:\n      - no-new-privileges:true\n' \
+  '' \
+  'Swan runtime must disable new privileges'
+
+mutate_and_require_rejection \
+  missing-bootstrap-interop-runtime-target \
+  $'  swan-bootstrap:\n    build:\n      context: ..\n      dockerfile: Swan/Dockerfile\n      target: interop-runtime' \
+  $'  swan-bootstrap:\n    build:\n      context: ..\n      dockerfile: Swan/Dockerfile' \
+  'bootstrap must use the lab-only interop-runtime stage'
+
+mutate_file_and_require_rejection \
+  runtime-uses-full-swift-sdk \
+  Dockerfile \
+  'FROM swift:6.1-jammy-slim@sha256:9550779cb221a096c1a8a865739c41c0e10c4bba9ab14c4ec0b1cf2da6efdbb2 AS runtime' \
+  'FROM swift:6.1-jammy@sha256:12be34a341945adb64914405ed7b568fcb2d35edbd63a3755007e47dce59456e AS runtime' \
+  SWAN_INTEROP_DOCKERFILE \
+  'Swan runtime stage must use the pinned swift:6.1-jammy-slim image'
+
+mutate_file_and_require_rejection \
+  missing-runtime-healthcheck \
+  Dockerfile \
+  $'HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \\\n    CMD curl --fail --silent --show-error --max-time 2 http://127.0.0.1:3000/health >/dev/null\n' \
+  '' \
+  SWAN_INTEROP_DOCKERFILE \
+  'the runtime stage must define a HEALTHCHECK probing http://127.0.0.1:3000/health with curl'
+
+mutate_file_and_require_rejection \
+  lab-script-leaked-into-runtime \
+  Dockerfile \
+  'COPY Swan/Profiles /usr/local/share/swan/Profiles' \
+  $'COPY Swan/Profiles /usr/local/share/swan/Profiles\nCOPY Swan/interop/bootstrap-local-space.sh /usr/local/bin/swan-interop-bootstrap' \
+  SWAN_INTEROP_DOCKERFILE \
+  'lab scripts must not enter stage runtime; only interop-runtime may carry them'
 
 mutate_and_require_rejection \
   reference-pds-started-only \

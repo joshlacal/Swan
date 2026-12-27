@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   base64urlToUint8Array,
-  formatWebAuthnError,
   isWebAuthnSupported,
   performPasskeyAssertion,
   performPasskeyRegistration,
@@ -9,13 +8,9 @@ import {
 } from '../../../src/lib/webauthn';
 import type { WebAuthnChallenge } from '../../../src/lib/types';
 import {
-  base64URLToBuffer,
-  bufferToBase64URL,
   createMockPublicKeyCredential,
   mockWebAuthnCreate,
-  mockWebAuthnError,
   mockWebAuthnGet,
-  restoreWebAuthnMock,
   setupTestEnv,
   teardownTestEnv
 } from '../harness/test-env';

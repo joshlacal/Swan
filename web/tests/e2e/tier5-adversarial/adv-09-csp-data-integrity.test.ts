@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { base64urlToUint8Array, formatWebAuthnError, uint8ArrayToBase64URL } from '../../../src/lib/webauthn';
-import { generateBase32Secret, generateOtpauthUri, generateQrMatrix, generateQrSvg, generateQrSvgPath } from '../../../src/lib/qrcode';
+import { generateOtpauthUri, generateQrMatrix, generateQrSvg, generateQrSvgPath } from '../../../src/lib/qrcode';
 import { toasts } from '../../../src/lib/stores/toasts';
 import { modals } from '../../../src/lib/stores/modals';
 
@@ -153,7 +153,7 @@ describe('Tier 5 Adversarial: Strict CSP Compliance, Cryptography & Data Integri
   // --- T5-CSP-08: Modal Focus Trap Cycling ---
 
   it('T5-CSP-08: modal store and stacking preserves active pointer on open and close', () => {
-    const id1 = modals.open('app-password');
+    const _id1 = modals.open('app-password');
     expect(modals.isOpen('app-password')).toBe(true);
 
     const id2 = modals.push('stepup');

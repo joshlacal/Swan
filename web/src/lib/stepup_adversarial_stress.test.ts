@@ -3,7 +3,6 @@ import { get } from 'svelte/store';
 import {
   accountFetch,
   api,
-  getCSRF,
   setCSRF,
   setStepUpHandler
 } from './api';
@@ -11,7 +10,7 @@ import { stepup } from './stores/stepup';
 import { modals } from './stores/modals';
 import { portal } from './stores/portal';
 import * as webauthnModule from './webauthn';
-import type { ApiError, PortalSnapshot } from './types';
+import type { ApiError } from './types';
 
 function flush(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 15));
@@ -38,12 +37,12 @@ describe('Empirical Adversarial Challenge Suite: Step-Up Interceptor & Re-Auth E
   // ==========================================================================
   describe('1. Concurrency Coalescing & Batch Replays', () => {
     it('coalesces 100 simultaneous 403 mutations into a single prompt and replays with receipt token', async () => {
-      let callCount = 0;
+      let _callCount = 0;
       const replayedReceipts: (string | null)[] = [];
 
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const url = String(input);
-        callCount++;
+        _callCount++;
         const headers = new Headers(init?.headers);
         const receipt = headers.get('X-Swan-Step-Up');
 
@@ -97,11 +96,11 @@ describe('Empirical Adversarial Challenge Suite: Step-Up Interceptor & Re-Auth E
     });
 
     it('coalesces 50 simultaneous 403 mutations and replays with in-place session elevation (true)', async () => {
-      let callCount = 0;
+      let _callCount = 0;
       let sessionElevated = false;
 
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-        callCount++;
+        _callCount++;
         const headers = new Headers(init?.headers);
         const receipt = headers.get('X-Swan-Step-Up');
 
@@ -146,9 +145,9 @@ describe('Empirical Adversarial Challenge Suite: Step-Up Interceptor & Re-Auth E
     });
 
     it('handles mixed traffic: simultaneous GET requests and step-up mutations', async () => {
-      let stepUpCount = 0;
+      let _stepUpCount = 0;
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-        const url = String(input);
+        const _url = String(input);
         const method = (init?.method || 'GET').toUpperCase();
         const headers = new Headers(init?.headers);
 
@@ -166,7 +165,7 @@ describe('Empirical Adversarial Challenge Suite: Step-Up Interceptor & Re-Auth E
           });
         }
 
-        stepUpCount++;
+        _stepUpCount++;
         return new Response(
           JSON.stringify({ code: 'step_up_required', message: 'Step-up required' }),
           { status: 403, headers: { 'Content-Type': 'application/json' } }
@@ -239,9 +238,9 @@ describe('Empirical Adversarial Challenge Suite: Step-Up Interceptor & Re-Auth E
     });
 
     it('allows clean subsequent step-up request immediately after cancellation without stale state', async () => {
-      let callCount = 0;
+      let _callCount = 0;
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-        callCount++;
+        _callCount++;
         const headers = new Headers(init?.headers);
         if (headers.get('X-Swan-Step-Up') === 'fresh-token-after-cancel') {
           return new Response(JSON.stringify({ success: true }), {
@@ -277,9 +276,9 @@ describe('Empirical Adversarial Challenge Suite: Step-Up Interceptor & Re-Auth E
   // ==========================================================================
   describe('3. Chained & Sequential Step-Up Cycles', () => {
     it('handles chained step-up triggered inside .then() handler of previous step-up', async () => {
-      let callCount = 0;
+      let _callCount = 0;
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-        callCount++;
+        _callCount++;
         const headers = new Headers(init?.headers);
         const receipt = headers.get('X-Swan-Step-Up');
 

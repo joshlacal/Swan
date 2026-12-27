@@ -172,9 +172,9 @@ describe('Tier 5 Adversarial: Concurrency Races, Double-Submit, Lifecycle & Step
     // Drop session elevation to trigger 403s
     backend.expireSessionStepUp(session.sessionToken);
 
-    let stepUpRequestedTimes = 0;
-    setStepUpHandler(async (context) => {
-      stepUpRequestedTimes++;
+    let _stepUpRequestedTimes = 0;
+    setStepUpHandler(async (_context) => {
+      _stepUpRequestedTimes++;
       // Elevate session in-place
       backend.elevateSession(session.sessionToken);
       return true;

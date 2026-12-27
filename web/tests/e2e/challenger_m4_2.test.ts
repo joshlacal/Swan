@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { api, accountFetch, setCSRF, setStepUpHandler } from '../../src/lib/api';
-import { portal, currentAccount, currentIdentity, activeSessions, activeApps, activePasswords, activeFactors, SECTIONS } from '../../src/lib/stores/portal';
+import { portal } from '../../src/lib/stores/portal';
 import { modals, activeModal } from '../../src/lib/stores/modals';
 import { toasts } from '../../src/lib/stores/toasts';
 import { stepup } from '../../src/lib/stores/stepup';
@@ -9,15 +9,6 @@ import { setupTestEnv, teardownTestEnv } from './harness/test-env';
 import type { MockSwanBackend, MockSession } from './harness/mock-backend';
 
 // View components imports
-import OverviewView from '../../src/lib/components/views/OverviewView.svelte';
-import ProfileView from '../../src/lib/components/views/ProfileView.svelte';
-import SecurityView from '../../src/lib/components/views/SecurityView.svelte';
-import RecoveryView from '../../src/lib/components/views/RecoveryView.svelte';
-import SessionsView from '../../src/lib/components/views/SessionsView.svelte';
-import AppsView from '../../src/lib/components/views/AppsView.svelte';
-import PasswordsView from '../../src/lib/components/views/PasswordsView.svelte';
-import ExportView from '../../src/lib/components/views/ExportView.svelte';
-import LifecycleView from '../../src/lib/components/views/LifecycleView.svelte';
 
 describe('Adversarial Challenge M4-2: Modal Triggers, HTTP DELETE Verbs, and Step-Up Interception', () => {
   let backend: MockSwanBackend;

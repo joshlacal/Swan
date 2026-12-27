@@ -11,7 +11,6 @@ import {
   accountFetch,
   setCSRF,
   setStepUpHandler,
-  type PortalSnapshot
 } from '../../../src/lib/api';
 import {
   performPasskeyRegistration,
@@ -23,11 +22,6 @@ import {
 } from '../../../src/lib/qrcode';
 import {
   portal,
-  activeFactors,
-  activePasswords,
-  activeSessions,
-  currentAccount,
-  currentIdentity
 } from '../../../src/lib/stores/portal';
 import { modals } from '../../../src/lib/stores/modals';
 import { toasts } from '../../../src/lib/stores/toasts';
@@ -35,7 +29,6 @@ import { MockSwanBackend } from '../harness/mock-backend';
 import {
   setupTestEnv,
   teardownTestEnv,
-  bufferToBase64URL
 } from '../harness/test-env';
 
 describe('Tier 4: Real-World Application User Journeys', () => {
@@ -153,8 +146,8 @@ describe('Tier 4: Real-World Application User Journeys', () => {
     // Create current phone session + 3 remote sessions + 2 app passwords
     const phoneSession = backend.createSession(USER_BOB_DID, { label: 'Bob iPhone (Current)', activeCookie: true });
     const laptopSession1 = backend.createSession(USER_BOB_DID, { label: 'Old Work Laptop', activeCookie: false });
-    const laptopSession2 = backend.createSession(USER_BOB_DID, { label: 'Public Library PC', activeCookie: false });
-    const laptopSession3 = backend.createSession(USER_BOB_DID, { label: 'Lost iPad', activeCookie: false });
+    const _laptopSession2 = backend.createSession(USER_BOB_DID, { label: 'Public Library PC', activeCookie: false });
+    const _laptopSession3 = backend.createSession(USER_BOB_DID, { label: 'Lost iPad', activeCookie: false });
 
     backend.addAppPassword(USER_BOB_DID, 'Deck Client');
     backend.addAppPassword(USER_BOB_DID, 'Old Third Party Reader');
@@ -430,7 +423,7 @@ describe('Tier 4: Real-World Application User Journeys', () => {
     });
 
     // Grace is working with an active session
-    let session = backend.createSession(USER_GRACE_DID);
+    const session = backend.createSession(USER_GRACE_DID);
     setCSRF(session.csrfToken);
 
     // Form input state saved in component memory
@@ -492,7 +485,7 @@ describe('Tier 4: Real-World Application User Journeys', () => {
     });
 
     // Heidi has lost TOTP factor and 2 recovery codes
-    const oldTotp = backend.addFactor(USER_HEIDI_DID, { kind: 'totp', label: 'Lost Phone', secret: 'SECRET123', enabled: true });
+    const _oldTotp = backend.addFactor(USER_HEIDI_DID, { kind: 'totp', label: 'Lost Phone', secret: 'SECRET123', enabled: true });
     backend.setRecoveryCodes(USER_HEIDI_DID, ['RCV-EMERG-1111', 'RCV-EMERG-2222']);
 
     const bootResp = await fetch('/account/api/bootstrap');

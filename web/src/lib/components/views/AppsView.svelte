@@ -92,7 +92,7 @@
 
                   {#if app.scopes && app.scopes.length > 0}
                     <div class="flex flex-wrap gap-1.5">
-                      {#each app.scopes as scope}
+                      {#each app.scopes as scope (scope)}
                         <span class="badge badge-neutral badge-sm">{scope}</span>
                       {/each}
                     </div>

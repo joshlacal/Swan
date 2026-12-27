@@ -449,6 +449,10 @@ public struct SwanLog: Sendable {
         logger = Logger(label: label)
     }
 
+    public init(logger: Logger) {
+        self.logger = logger
+    }
+
     public func event(_ message: Logger.Message, fields: [String: String] = [:]) {
         logger.info(message, metadata: fields.mapValues(Logger.MetadataValue.string))
     }

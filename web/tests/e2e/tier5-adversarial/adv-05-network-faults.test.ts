@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { accountFetch, api, bootstrap, getCSRF, readError, setCSRF, setStepUpHandler } from '../../../src/lib/api';
-import type { ApiError, PortalSnapshot } from '../../../src/lib/types';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { accountFetch, api, setCSRF, setStepUpHandler } from '../../../src/lib/api';
+import type { ApiError } from '../../../src/lib/types';
 import type { MockSession } from '../harness/mock-backend';
 import { setupTestEnv, teardownTestEnv } from '../harness/test-env';
 import { portal } from '../../../src/lib/stores/portal';

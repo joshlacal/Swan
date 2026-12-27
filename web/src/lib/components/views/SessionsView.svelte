@@ -50,8 +50,8 @@
       reportSuccess('Session revoked.', sessionLabel);
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
-    } catch (err: any) {
-      reportError(err.message || 'Failed to revoke session.');
+    } catch (err: unknown) {
+      reportError((err as { message?: string })?.message || 'Failed to revoke session.');
     } finally {
       revokingId = null;
       await restoreFocus();
@@ -67,8 +67,8 @@
       reportSuccess('All other sessions were signed out.');
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
-    } catch (err: any) {
-      reportError(err.message || 'Failed to sign out other sessions.');
+    } catch (err: unknown) {
+      reportError((err as { message?: string })?.message || 'Failed to sign out other sessions.');
     } finally {
       revokingOthers = false;
       await restoreFocus();

@@ -1,4 +1,5 @@
 import CATHandleDNS
+import Dispatch
 import Foundation
 import PetrelPLC
 @testable import SwanAccounts
@@ -138,6 +139,106 @@ final class ATHandleVerificationTests: XCTestCase {
             }
         }
         XCTAssertLessThan(malformedResult, 0)
+    }
+
+    func testQueryTXTResultBoundsValidationRejectsOverBoundZeroAndNegativeLengths() throws {
+        let response = dnsTXTResponse(chunks: [
+            Data("did=".utf8),
+            Data(did.utf8),
+        ])
+        let payload = Data("did=\(did)".utf8)
+        var output = [UInt8](repeating: 0, count: 128)
+
+        let overBoundResult = response.withUnsafeBufferPointer { input in
+            output.withUnsafeMutableBufferPointer { destination in
+                swan_at_handle_parse_query_txt_result(
+                    input.baseAddress,
+                    input.count,
+                    Int32(input.count + 1),
+                    destination.baseAddress,
+                    destination.count
+                )
+            }
+        }
+        XCTAssertEqual(overBoundResult, -2)
+
+        let zeroLengthResult = response.withUnsafeBufferPointer { input in
+            output.withUnsafeMutableBufferPointer { destination in
+                swan_at_handle_parse_query_txt_result(
+                    input.baseAddress,
+                    input.count,
+                    0,
+                    destination.baseAddress,
+                    destination.count
+                )
+            }
+        }
+        XCTAssertEqual(zeroLengthResult, -2)
+
+        let negativeLengthResult = response.withUnsafeBufferPointer { input in
+            output.withUnsafeMutableBufferPointer { destination in
+                swan_at_handle_parse_query_txt_result(
+                    input.baseAddress,
+                    input.count,
+                    -1,
+                    destination.baseAddress,
+                    destination.count
+                )
+            }
+        }
+        XCTAssertEqual(negativeLengthResult, -1)
+
+        let validResult = response.withUnsafeBufferPointer { input in
+            output.withUnsafeMutableBufferPointer { destination in
+                swan_at_handle_parse_query_txt_result(
+                    input.baseAddress,
+                    input.count,
+                    Int32(input.count),
+                    destination.baseAddress,
+                    destination.count
+                )
+            }
+        }
+        XCTAssertEqual(Int(validResult), payload.count + 2)
+        XCTAssertEqual(
+            Data(output.prefix(Int(validResult))),
+            Data([UInt8(payload.count >> 8), UInt8(payload.count & 0xff)])
+                + payload
+        )
+    }
+
+    func testConcurrentQueryTXTCallsAreThreadSafe() async {
+        let iterations = 16
+        let results = await withTaskGroup(of: Int32.self) { group in
+            for index in 0 ..< iterations {
+                group.addTask {
+                    await withCheckedContinuation { continuation in
+                        DispatchQueue.global(qos: .utility).async {
+                            var output = [UInt8](repeating: 0, count: 1024)
+                            let name = "_atproto.concurrent-\(index).invalid"
+                            let result = swan_at_handle_query_txt(
+                                name,
+                                &output,
+                                output.count
+                            )
+                            continuation.resume(returning: result)
+                        }
+                    }
+                }
+            }
+            var collected: [Int32] = []
+            for await result in group {
+                collected.append(result)
+            }
+            return collected
+        }
+        XCTAssertEqual(results.count, iterations)
+        for result in results {
+            XCTAssertTrue(
+                result == -1 || result == 0,
+                "expected lookup failure (-1) or empty answer (0) for .invalid query, got \(result)"
+            )
+        }
     }
 
     func testLaboratoryTestHandleUsesConfiguredLiteralLoopbackOrigin() async throws {

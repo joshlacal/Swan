@@ -527,12 +527,22 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
                 context: context,
                 requestBodyAdmission: requestBodyAdmission
             )
-            let subject = try await authorizedSubject(
+            let principal = try await authorizedPrincipal(
                 request,
                 path: path,
                 now: now
             )
             authorizedOAuth = true
+            try enforcingScope(
+                route: path,
+                logger: context.logger,
+                denial: AccountEmailXRPCFailure.unauthorized
+            ) {
+                try principal.permissions.requireAccount(
+                    .init(attr: .email, action: .manage)
+                )
+            }
+            let subject = principal.subject
             try await admit(
                 operation: .requestEmailConfirmation,
                 did: subject,
@@ -585,12 +595,22 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
             guard validProof(input.token) else {
                 throw AccountEmailXRPCFailure.invalidToken
             }
-            let subject = try await authorizedSubject(
+            let principal = try await authorizedPrincipal(
                 request,
                 path: path,
                 now: now
             )
             authorizedOAuth = true
+            try enforcingScope(
+                route: path,
+                logger: context.logger,
+                denial: AccountEmailXRPCFailure.unauthorized
+            ) {
+                try principal.permissions.requireAccount(
+                    .init(attr: .email, action: .manage)
+                )
+            }
+            let subject = principal.subject
             try await admit(
                 operation: .confirmEmail,
                 did: subject,
@@ -642,7 +662,7 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
                 context: context,
                 requestBodyAdmission: requestBodyAdmission
             )
-            _ = try await authorizedSubject(request, path: path, now: now)
+            _ = try await authorizedPrincipal(request, path: path, now: now)
             return accountEmailError(.forbidden, "Forbidden")
         } catch {
             return await response(for: error, now: now)
@@ -671,7 +691,7 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
                   input.token.map(validOpaqueEmailToken) ?? true else {
                 throw AccountEmailXRPCFailure.invalidRequest
             }
-            _ = try await authorizedSubject(request, path: path, now: now)
+            _ = try await authorizedPrincipal(request, path: path, now: now)
             return accountEmailError(.forbidden, "Forbidden")
         } catch {
             return await response(for: error, now: now)
@@ -811,11 +831,11 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
         }
     }
 
-    private func authorizedSubject(
+    private func authorizedPrincipal(
         _ request: Request,
         path: String,
         now: Date
-    ) async throws -> String {
+    ) async throws -> AuthorizedPrincipal {
         let authorization: AuthorizationContext
         do {
             authorization = try await authorizer.authorizeAccountEmail(
@@ -836,16 +856,15 @@ private struct SwanAccountEmailXRPCHandlers: Sendable {
         } catch {
             throw AccountEmailXRPCFailure.unavailable
         }
-        // NOT YET PORTED (§6.5.10): `requestEmailConfirmation` is the ONE
-        // non-space family with a live Swan counterpart —
-        // `server/requestEmailConfirmation.ts:18` asserts
-        // `assertAccount({attr:'email', action:'manage'})`. It is the cheapest
-        // `account:` port and the natural first one. Base scope only until then.
+        // Authorization floor only: confirms an OAuth account credential with
+        // the base `atproto` scope. Live email confirmation routes enforce
+        // `requireAccount(.init(attr: .email, action: .manage))` via
+        // `enforcingScope` immediately after this single authorize call.
         guard case let .accountOAuth(subject, permissions) = authorization,
               permissions.hasBaseATProtocolScope else {
             throw AccountEmailXRPCFailure.unauthorized
         }
-        return subject
+        return AuthorizedPrincipal(subject: subject, permissions: permissions)
     }
 
     private func admit(

@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { accountFetch, api, setCSRF } from '../../../src/lib/api';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { api, setCSRF } from '../../../src/lib/api';
 import { activeModal, modals } from '../../../src/lib/stores/modals';
-import { activePasswords, portal } from '../../../src/lib/stores/portal';
+import { portal } from '../../../src/lib/stores/portal';
 import { toasts } from '../../../src/lib/stores/toasts';
 import type { ApiError } from '../../../src/lib/types';
 import type { MockSession } from '../harness/mock-backend';

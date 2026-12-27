@@ -313,6 +313,56 @@ final class InboundMigrationCLITests: XCTestCase {
         XCTAssertNil(invites[0]["redeemedAt"])
     }
 
+    func testServeRefusesInboundMigrationPLCLaboratoryOnPublicOrigin() throws {
+        let executable = try SwanCLITestExecutable.require()
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let unusedDataDir = root.appending(path: "unused-data")
+        let inviteSecretFile = root.appending(path: "invite-secret")
+        let kekFile = root.appending(path: "account-kek")
+        let legacyKeyFile = root.appending(path: "legacy-session-key")
+        let oauthServerKeyFile = root.appending(path: "oauth-server-key")
+        try writeOwnerOnlySecret(Data(repeating: 0x31, count: 32), to: inviteSecretFile)
+        try writeOwnerOnlySecret(Data(repeating: 0x42, count: 32), to: kekFile)
+        try writeOwnerOnlySecret(Data(repeating: 0x53, count: 32), to: legacyKeyFile)
+        try writeOwnerOnlySecret(Data(repeating: 0x64, count: 32), to: oauthServerKeyFile)
+
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = [
+            "serve",
+            "--data-directory", unusedDataDir.path,
+            "--public-url", "https://swan.catbird.blue",
+            "--oauth-server-key-file", oauthServerKeyFile.path,
+            "--enable-legacy-sessions",
+            "--legacy-session-signing-key-file", legacyKeyFile.path,
+            "--legacy-session-account-kek-file", kekFile.path,
+            "--enable-public-repository-mutations",
+            "--public-account-kek-file", kekFile.path,
+            "--enable-inbound-migration",
+            "--inbound-migration-secret-file", inviteSecretFile.path,
+            "--inbound-migration-account-kek-file", kekFile.path,
+            "--inbound-migration-plc-origin", "http://127.0.0.1:41234",
+            "--inbound-migration-plc-laboratory",
+        ]
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        process.waitUntilExit()
+
+        let errText = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertNotEqual(process.terminationStatus, 0)
+        XCTAssertTrue(errText.contains("--inbound-migration-plc-laboratory"), errText)
+        XCTAssertTrue(errText.contains("--public-url"), errText)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: unusedDataDir.path),
+            "refused public-origin boot must exit before creating data directory"
+        )
+    }
+
     private func runSwanCLI(executable: URL, arguments: [String]) throws -> Data {
         let process = Process()
         process.executableURL = executable

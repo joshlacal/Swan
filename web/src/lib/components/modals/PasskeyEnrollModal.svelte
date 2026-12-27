@@ -67,7 +67,7 @@
       } catch {
         // Non-blocking snapshot refresh
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       stage = 'input';
       error = formatWebAuthnError(err);
     }

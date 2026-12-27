@@ -3,7 +3,6 @@ import { MockSwanBackend } from './mock-backend';
 import {
   setupTestEnv,
   teardownTestEnv,
-  getTestBackend,
   stringToBase64URL,
   base64URLToString,
   bufferToBase64URL,
@@ -157,7 +156,7 @@ describe('MockSwanBackend & TestEnv Harness', () => {
     });
 
     it('returns complete portal snapshot when authenticated', async () => {
-      const session = backend.createSession('did:plc:swan-test-user-12345');
+      const _session = backend.createSession('did:plc:swan-test-user-12345');
       const resp = await fetch('/account/api/portal');
       expect(resp.status).toBe(200);
       const snapshot = await resp.json();

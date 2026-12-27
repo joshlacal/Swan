@@ -11,28 +11,22 @@ import {
   accountFetch,
   setCSRF,
   setStepUpHandler,
-  type PortalSnapshot
 } from '../../../src/lib/api';
 import {
   performPasskeyRegistration,
   performPasskeyAssertion,
-  base64urlToUint8Array,
-  uint8ArrayToBase64URL
 } from '../../../src/lib/webauthn';
 import {
   generateQrSvg,
   generateOtpauthUri,
-  generateQrSvgPath
 } from '../../../src/lib/qrcode';
-import { portal, activeFactors, activePasswords, activeSessions, currentIdentity } from '../../../src/lib/stores/portal';
-import { modals, activeModal } from '../../../src/lib/stores/modals';
+import { portal, activePasswords } from '../../../src/lib/stores/portal';
+import { modals } from '../../../src/lib/stores/modals';
 import { toasts } from '../../../src/lib/stores/toasts';
 import { MockSwanBackend } from '../harness/mock-backend';
 import {
   setupTestEnv,
   teardownTestEnv,
-  base64URLToBuffer,
-  bufferToBase64URL
 } from '../harness/test-env';
 
 describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
@@ -86,7 +80,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
 
     // 2. Configure Step-Up handler that performs TOTP verification when prompted
     let stepUpInvoked = false;
-    setStepUpHandler(async ({ operation }) => {
+    setStepUpHandler(async ({ operation: _operation }) => {
       stepUpInvoked = true;
       const stepUpResp = await api.stepUpTotp(totpFactorID, '654321');
       return stepUpResp.factorToken!;
@@ -624,7 +618,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
 
     // Setup factors
     const pk = backend.addFactor(TEST_DID, { kind: 'passkey', label: 'MacBook', credentialID: 'pk_1', enabled: true });
-    const totp = backend.addFactor(TEST_DID, { kind: 'totp', label: 'Phone', secret: 'SECRET', enabled: true });
+    const _totp = backend.addFactor(TEST_DID, { kind: 'totp', label: 'Phone', secret: 'SECRET', enabled: true });
 
     let snap = await api.fetchSnapshot();
     expect(snap.factors.length).toBe(2);
