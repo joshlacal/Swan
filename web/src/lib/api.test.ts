@@ -55,6 +55,22 @@ describe('account API client', () => {
       expect(((request as RequestInit).headers as Headers).get('X-Swan-CSRF')).toBe('existing-csrf-token');
     });
 
+    it('does not replay a rejected login or invalidate a newer token', async () => {
+      setCSRF('earlier-token');
+      const handler = vi.fn().mockResolvedValue(true);
+      setStepUpHandler(handler);
+      const requests = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(JSON.stringify({ code: 'request_not_allowed' }), { status: 403 })
+      );
+
+      const attempt = api.login({ handle: 'reader.test', password: 'fixture' });
+      setCSRF('newer-token');
+      await expect(attempt).rejects.toMatchObject({ status: 403, code: 'request_not_allowed' });
+      expect(requests).toHaveBeenCalledTimes(1);
+      expect(handler).not.toHaveBeenCalled();
+      expect(getCSRF()).toBe('newer-token');
+    });
+
     it('sets X-Swan-Step-Up header when stepUpReceipt option is provided', async () => {
       setCSRF('csrf-123');
       const fetchMock = vi

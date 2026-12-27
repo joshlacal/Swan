@@ -142,8 +142,8 @@
         </div>
       {/if}
 
-      <fieldset class="fieldset gap-1">
-        <legend class="fieldset-legend text-xs font-semibold uppercase tracking-wider text-base-content/70">App name or device</legend>
+      <div class="fieldset gap-1">
+        <label for="app-name" class="fieldset-legend text-xs font-semibold uppercase tracking-wider text-base-content/70">App name or device</label>
         <input
           id="app-name"
           type="text"
@@ -154,7 +154,7 @@
           required
           disabled={submitting}
         />
-      </fieldset>
+      </div>
 
       <fieldset class="fieldset gap-2">
         <legend class="fieldset-legend text-xs font-semibold uppercase tracking-wider text-base-content/70">Access permissions</legend>

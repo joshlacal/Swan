@@ -10,6 +10,7 @@
     type NavigationSection
   } from '$lib/stores/portal';
   import { modals } from '$lib/stores/modals';
+  import { stepup } from '$lib/stores/stepup';
   import { toasts } from '$lib/stores/toasts';
 
   // Section Views
@@ -42,29 +43,61 @@
   let password = $state('');
   let signingIn = $state(false);
   let loginError = $state('');
+  let handleInput = $state<HTMLInputElement>();
+  let hadAccount = false;
+
+  // A refresh can expire the session while a dialog owns keyboard focus.
+  // Clear the stack before another account can mount its dialog controllers.
+  $effect(() => {
+    const signedIn = Boolean($portal.snapshot);
+    if (hadAccount && !signedIn) {
+      stepup.cancelStepUp();
+      modals.closeAll();
+      void tick().then(() => handleInput?.focus());
+    }
+    hadAccount = signedIn;
+  });
 
   const currentSection = $derived(
     SECTIONS.find((s) => s.id === $portal.activeTab) ?? SECTIONS[0]
   );
 
+  let pendingLoad = $state<symbol>();
+
   async function loadPortal() {
+    // Refresh is available across sections. A slower request must not replace
+    // a newer result or a snapshot updated by a different account action.
+    const load = Symbol();
+    pendingLoad = load;
+    const initial = $portal.snapshot;
+    const isCurrent = () => pendingLoad === load && $portal.snapshot === initial;
+
     portal.setLoading(true);
     portal.setError(null);
     try {
       await bootstrap();
       const snapshot = await api.fetchSnapshot();
-      portal.setSnapshot(snapshot);
+      if (isCurrent()) portal.setSnapshot(snapshot);
     } catch (caught) {
       // The API throws a structured response even for an ordinary signed-out visit.
       const signedOut = caught && typeof caught === 'object' && 'status' in caught && caught.status === 401;
       if (signedOut) {
         portal.reset();
-      } else {
+      } else if (isCurrent()) {
         portal.setError('Couldn’t load your account. Check your connection and try again.');
       }
     } finally {
-      portal.setLoading(false);
+      if (pendingLoad === load) {
+        pendingLoad = undefined;
+        portal.setLoading(false);
+      }
     }
+  }
+
+  async function retryInitialLoad() {
+    await loadPortal();
+    // The retry button disappears on success, even when the URL has no hash.
+    if ($portal.snapshot) await showSection(sectionFromUrl());
   }
 
   function sectionFromUrl(): NavigationSection {
@@ -72,12 +105,18 @@
     return SECTIONS.find(({ id }) => id === hash)?.id ?? 'overview';
   }
 
+  // Back and Forward can change the hash while a dialog owns focus.
+  // Keep its opener mounted and apply only the last destination on close.
+  let pendingSection = $state<NavigationSection>();
+  $effect(() => {
+    if (!pendingSection || $modals.active) return;
+    const section = pendingSection;
+    pendingSection = undefined;
+    if ($portal.snapshot && section !== $portal.activeTab) void showSection(section);
+  });
+
   onMount(() => {
-    const syncSection = () => {
-      if ($portal.snapshot && sectionFromUrl() !== $portal.activeTab) {
-        void showSection(sectionFromUrl());
-      }
-    };
+    const syncSection = () => { pendingSection = sectionFromUrl(); };
     window.addEventListener('hashchange', syncSection);
     void loadPortal().then(syncSection);
     return () => window.removeEventListener('hashchange', syncSection);
@@ -125,7 +164,15 @@
     await tick();
     // Native select typeahead can emit several changes before the user finishes typing.
     if (focus === 'heading') heading?.focus({ preventScroll: true });
-    window.scrollTo({ top: 0 });
+    // With enlarged text or a short viewport the header can push the
+    // focused picker or heading below the fold even at the top of the page.
+    const target = focus === 'heading' ? heading : document.activeElement;
+    if (target && (target === heading || target instanceof HTMLSelectElement)
+      && target.getBoundingClientRect().bottom + window.scrollY > window.innerHeight) {
+      target.scrollIntoView({ block: 'center' });
+    } else {
+      window.scrollTo({ top: 0 });
+    }
   }
 </script>
 
@@ -150,7 +197,7 @@
     <p class="text-sm text-base-content/60">Loading account…</p>
   </main>
 {:else if !$portal.snapshot}
-  <main class="min-h-screen flex items-center justify-center p-4" aria-labelledby="sign-in-title">
+  <main class="sign-in min-h-screen flex items-center justify-center p-4" aria-labelledby="sign-in-title">
     <div class="card bg-base-100 w-full max-w-sm shadow-sm">
       <div class="card-body gap-4">
         {@render wordmark()}
@@ -159,7 +206,7 @@
         {#if $portal.error}
           <div class="alert alert-error text-sm" role="alert">
             <span>{$portal.error}</span>
-            <button type="button" class="btn btn-xs btn-outline" onclick={loadPortal}>Retry</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick={retryInitialLoad}>Retry</button>
           </div>
         {/if}
 
@@ -175,6 +222,7 @@
             <input
               id="handle"
               class="input w-full"
+              bind:this={handleInput}
               bind:value={handle}
               autocomplete="username"
               autocapitalize="none"
@@ -276,8 +324,10 @@
     <main class="min-w-0">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
         <h1 bind:this={heading} tabindex="-1" class="section-title">{currentSection.label}</h1>
-        <button type="button" class="btn btn-ghost gap-2 px-2" onclick={loadPortal} aria-label="Refresh data">
-          {#if $portal.lastUpdated}
+        <button type="button" class="btn btn-ghost gap-2 px-2" onclick={loadPortal} aria-label="Refresh data" aria-busy={!!pendingLoad}>
+          {#if pendingLoad}
+            <span class="text-xs font-normal">Refreshing…</span>
+          {:else if $portal.lastUpdated}
             <span class="text-xs text-base-content/75 font-normal">
               Updated {new Date($portal.lastUpdated).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
             </span>
@@ -318,45 +368,81 @@
   </div>
 {/if}
 
-<!-- Modal Dialog Controller Mounts -->
-<StepUpModal />
+{#if $portal.snapshot}
+  <StepUpModal />
 
-<AppPasswordModal
-  isOpen={$modals.active?.type === 'app-password' || $modals.active?.type === 'app-password-create' || modals.isOpen('app-password')}
-  onClose={() => modals.close('app-password')}
-/>
+  <AppPasswordModal
+    isOpen={$modals.active?.type === 'app-password' || $modals.active?.type === 'app-password-create' || modals.isOpen('app-password')}
+    onClose={() => modals.close('app-password')}
+  />
 
-<PasskeyEnrollModal
-  isOpen={$modals.active?.type === 'passkey-enroll' || modals.isOpen('passkey-enroll')}
-  onClose={() => modals.close('passkey-enroll')}
-/>
+  <PasskeyEnrollModal
+    isOpen={$modals.active?.type === 'passkey-enroll' || modals.isOpen('passkey-enroll')}
+    onClose={() => modals.close('passkey-enroll')}
+  />
 
-<TotpEnrollModal
-  isOpen={$modals.active?.type === 'totp-enroll' || modals.isOpen('totp-enroll')}
-  onClose={() => modals.close('totp-enroll')}
-/>
+  <TotpEnrollModal
+    isOpen={$modals.active?.type === 'totp-enroll' || modals.isOpen('totp-enroll')}
+    onClose={() => modals.close('totp-enroll')}
+  />
 
-<RecoveryRotateModal
-  isOpen={$modals.active?.type === 'recovery-rotate' || modals.isOpen('recovery-rotate')}
-  onClose={() => modals.close('recovery-rotate')}
-/>
+  <RecoveryRotateModal
+    isOpen={$modals.active?.type === 'recovery-rotate' || modals.isOpen('recovery-rotate')}
+    onClose={() => modals.close('recovery-rotate')}
+  />
 
-<DidWebModal
-  isOpen={$modals.active?.type === 'did-web' || modals.isOpen('did-web')}
-  initialMode={$modals.active?.payload?.mode ?? $modals.active?.payload?.initialMode ?? 'new'}
-  onClose={() => modals.close('did-web')}
-/>
+  <DidWebModal
+    isOpen={$modals.active?.type === 'did-web' || modals.isOpen('did-web')}
+    initialMode={$modals.active?.payload?.mode ?? $modals.active?.payload?.initialMode ?? 'new'}
+    onClose={() => modals.close('did-web')}
+  />
 
-<ExportModal
-  isOpen={$modals.active?.type === 'export' || modals.isOpen('export')}
-  onClose={() => modals.close('export')}
-/>
+  <ExportModal
+    isOpen={$modals.active?.type === 'export' || modals.isOpen('export')}
+    onClose={() => modals.close('export')}
+  />
 
-<LifecycleModal
-  isOpen={$modals.active?.type === 'lifecycle-deactivate' || $modals.active?.type === 'lifecycle-delete' || $modals.active?.type === 'lifecycle' || modals.isOpen('lifecycle-deactivate') || modals.isOpen('lifecycle-delete')}
-  mode={$modals.active?.type === 'lifecycle-delete' || $modals.active?.payload?.mode === 'delete' ? 'delete' : 'deactivate'}
-  onClose={() => modals.close()}
-/>
+  <LifecycleModal
+    isOpen={$modals.active?.type === 'lifecycle-deactivate' || $modals.active?.type === 'lifecycle-delete' || $modals.active?.type === 'lifecycle' || modals.isOpen('lifecycle-deactivate') || modals.isOpen('lifecycle-delete')}
+    mode={$modals.active?.type === 'lifecycle-delete' || $modals.active?.payload?.mode === 'delete' ? 'delete' : 'deactivate'}
+    onClose={() => modals.close()}
+  />
+{/if}
 
 <!-- Toast Notifications Mount -->
 <ToastContainer position="bottom-right" />
+
+<style>
+  /* Limit gutters as text grows, leaving the fields and labels at the user's chosen size. */
+  @media (max-width: 40rem) {
+    .sign-in {
+      padding: min(1rem, 3vw);
+    }
+    .sign-in .card-body {
+      padding: min(1.5rem, 5vw);
+      gap: min(1rem, 5vw);
+    }
+    .sign-in h1 {
+      text-wrap: balance;
+    }
+    /* Keep the focus ring visible when Tab scrolls a field to the screen edge. */
+    .sign-in :is(.input, .btn, .link) {
+      scroll-margin-block: .5rem;
+    }
+    .sign-in .input {
+      padding-inline: min(.75rem, 4vw);
+    }
+  }
+  @media (max-width: 24rem) {
+    .sign-in {
+      padding: 0;
+      background: var(--color-base-100);
+    }
+    .sign-in .card {
+      box-shadow: none;
+    }
+    .sign-in .card-body {
+      padding-block: 1.25rem;
+    }
+  }
+</style>

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+  import { get } from 'svelte/store';
   import Modal from '$lib/components/ui/Modal.svelte';
   import CopyButton from '$lib/components/ui/CopyButton.svelte';
   import { api } from '$lib/api';
@@ -15,6 +17,8 @@
   let stage = $state<'confirm' | 'rotating' | 'displayed'>('confirm');
   let codes = $state<string[]>([]);
   let acknowledged = $state(false);
+  let codeList = $state<HTMLDivElement>();
+  const preventClose = $derived(stage === 'rotating' || (stage === 'displayed' && !acknowledged));
   let error = $state<string | null>(null);
 
   async function handleRotate() {
@@ -26,11 +30,20 @@
       if (response.recoveryCodes && response.recoveryCodes.length > 0) {
         codes = response.recoveryCodes;
         stage = 'displayed';
-        toasts.success('Recovery codes rotated successfully');
+        await tick();
+        // The submit button was replaced. Announce the new title and instructions
+        // without scrolling past the one-time list on a phone.
+        const dialog = codeList?.closest<HTMLElement>('[role="dialog"]');
+        if (!dialog?.isConnected) return;
+        dialog.scrollTo(0, 0);
+        dialog.focus();
 
+        const previous = get(portal).snapshot;
+        if (!previous) return;
         try {
           const snapshot = await api.fetchSnapshot();
-          portal.setSnapshot(snapshot);
+          // A forced sign-out can unmount this dialog while the request is in flight.
+          if (get(portal).snapshot === previous) portal.setSnapshot(snapshot);
         } catch {
           // Non-blocking snapshot refresh
         }
@@ -75,6 +88,7 @@
   }
 
   function handleFinish() {
+    if (preventClose) return;
     stage = 'confirm';
     codes = [];
     acknowledged = false;
@@ -86,9 +100,9 @@
 <Modal
   {isOpen}
   title={stage === 'displayed' ? 'New recovery codes' : 'Rotate recovery codes'}
-  description={stage === 'displayed' ? 'Save these single-use codes offline.' : 'Generate a new set of emergency recovery codes.'}
+  description={stage === 'displayed' ? 'Save these codes now. You can’t view them again. Confirm below to close.' : 'Generate a new set of emergency recovery codes.'}
   size={stage === 'displayed' ? 'lg' : 'md'}
-  preventClose={stage === 'rotating'}
+  {preventClose}
   onClose={handleFinish}
 >
   {#if stage === 'displayed'}
@@ -97,11 +111,11 @@
         <span>Previous recovery codes are invalidated. Each code below can be used once for emergency access.</span>
       </div>
 
-      <div class="grid grid-cols-2 gap-2 font-mono text-sm p-3 bg-base-200/50 border border-base-300 rounded" role="region" aria-label="Recovery codes list">
+      <div bind:this={codeList} class="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-sm p-3 bg-base-200/50 border border-base-300 rounded" role="region" aria-label="Recovery codes list">
         {#each codes as code, i}
           <div class="flex items-center gap-2 p-1.5 bg-base-100 rounded">
             <span class="text-xs text-base-content/50">{String(i + 1).padStart(2, '0')}.</span>
-            <code class="font-semibold">{code}</code>
+            <code class="min-w-0 break-all font-semibold">{code}</code>
           </div>
         {/each}
       </div>
@@ -112,6 +126,7 @@
           variant="ghost"
           size="sm"
           class="btn btn-outline btn-sm"
+          title="Copy all codes"
           label="Copy all codes"
           copiedLabel="Copied"
         />
