@@ -78,11 +78,24 @@
       return;
     }
 
-    if (e.key === 'Tab' && dialogElement) {
+    if (e.key === 'Tab' && dialogElement && !e.defaultPrevented) {
+      // A verification dialog can open above the submitting form. Only the
+      // dialog containing the event target should handle its keyboard input.
+      const owner = e.target instanceof Element ? e.target.closest('[role="dialog"]') : null;
+      if (owner && owner !== dialogElement) return;
+
       const focusables = dialogElement.querySelectorAll<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])'
       );
-      if (focusables.length === 0) return;
+      // Disabling or replacing the focused control can send focus to the
+      // document. Keep Tab inside even when the whole form is temporarily busy.
+      if (!focusables.length || !dialogElement.contains(document.activeElement)
+        || document.activeElement === dialogElement) {
+        e.preventDefault();
+        const target = focusables[e.shiftKey ? focusables.length - 1 : 0];
+        (target ?? dialogElement).focus();
+        return;
+      }
 
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
