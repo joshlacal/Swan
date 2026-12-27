@@ -1,4 +1,10 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+
+async function tabToButton(page: Page) {
+  // macOS WebKit uses Option-Tab to include buttons in keyboard navigation.
+  const macWebKit = process.platform === 'darwin' && page.context().browser()?.browserType().name() === 'webkit';
+  await page.keyboard.press(macWebKit ? 'Alt+Tab' : 'Tab');
+}
 
 test.describe('account portal over local HTTPS', () => {
   test('renders an accessible account shell and does not expose secrets in storage', async ({ page }) => {
@@ -80,6 +86,22 @@ test.describe('account settings using fixture snapshots', () => {
     }
   });
 
+  test('compact section picker keeps focus through native typeahead', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: snapshot }));
+    await page.goto('/account');
+    const picker = page.getByRole('combobox', { name: 'Account section' });
+    await picker.focus();
+    // The first letter selects Security. The remaining letters must still reach the picker.
+    await page.keyboard.type('ses');
+    await expect(picker).toBeFocused();
+    await expect(picker).toHaveValue('sessions');
+    await expect(page).toHaveURL(/#sessions$/);
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Sessions');
+    await tabToButton(page);
+    await expect(page.getByRole('button', { name: 'Refresh data' })).toBeFocused();
+  });
+
   const phone = { id: 'phone', label: 'Phone', kind: 'oauth', lastSeen: 'yesterday', current: false };
 
   test('keyboard sign-out keeps long device names clear of the next action', async ({ page }) => {
@@ -103,6 +125,8 @@ test.describe('account settings using fixture snapshots', () => {
     const laptop = page.getByRole('button', { name: 'Revoke session ' + label });
     const next = page.getByRole('button', { name: 'Revoke session Phone' });
     const result = page.getByRole('main').getByRole('status');
+    // Keep the live region mounted without showing a blank notification.
+    expect((await result.boundingBox())!.height).toBeLessThanOrEqual(1);
     await laptop.press('Enter');
     await expect(laptop).toHaveCount(0);
     await expect(result).toBeFocused();
@@ -112,7 +136,7 @@ test.describe('account settings using fixture snapshots', () => {
     const button = await next.boundingBox();
     expect(box!.y + box!.height).toBeLessThanOrEqual(button!.y);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
-    await page.keyboard.press('Tab');
+    await tabToButton(page);
     await expect(next).toBeFocused();
 
     const others = page.getByRole('button', { name: 'Sign out others' });

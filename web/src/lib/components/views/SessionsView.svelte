@@ -106,7 +106,7 @@
         tabindex="-1"
         role="status"
         aria-atomic="true"
-        class="empty:hidden min-w-0 rounded-lg bg-base-200 text-sm px-4 py-3"
+        class={success || error ? 'min-w-0 rounded-lg bg-base-200 text-sm px-4 py-3' : 'sr-only'}
       >
         {#if success}
           <p class="font-semibold">{success.summary}</p>
