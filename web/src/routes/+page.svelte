@@ -150,7 +150,7 @@
     <p class="text-sm text-base-content/60">Loading account…</p>
   </main>
 {:else if !$portal.snapshot}
-  <main class="min-h-screen flex items-center justify-center p-4" aria-labelledby="sign-in-title">
+  <main class="sign-in min-h-screen flex items-center justify-center p-4" aria-labelledby="sign-in-title">
     <div class="card bg-base-100 w-full max-w-sm shadow-sm">
       <div class="card-body gap-4">
         {@render wordmark()}
@@ -360,3 +360,38 @@
 
 <!-- Toast Notifications Mount -->
 <ToastContainer position="bottom-right" />
+
+<style>
+  /* Limit gutters as text grows, leaving the fields and labels at the user's chosen size. */
+  @media (max-width: 40rem) {
+    .sign-in {
+      padding: min(1rem, 3vw);
+    }
+    .sign-in .card-body {
+      padding: min(1.5rem, 5vw);
+      gap: min(1rem, 5vw);
+    }
+    .sign-in h1 {
+      text-wrap: balance;
+    }
+    /* Keep the focus ring visible when Tab scrolls a field to the screen edge. */
+    .sign-in :is(.input, .btn, .link) {
+      scroll-margin-block: .5rem;
+    }
+    .sign-in .input {
+      padding-inline: min(.75rem, 4vw);
+    }
+  }
+  @media (max-width: 24rem) {
+    .sign-in {
+      padding: 0;
+      background: var(--color-base-100);
+    }
+    .sign-in .card {
+      box-shadow: none;
+    }
+    .sign-in .card-body {
+      padding-block: 1.25rem;
+    }
+  }
+</style>
