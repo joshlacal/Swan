@@ -80,6 +80,78 @@ test.describe('account settings using fixture snapshots', () => {
     }
   });
 
+  const phone = { id: 'phone', label: 'Phone', kind: 'oauth', lastSeen: 'yesterday', current: false };
+
+  test('keyboard sign-out keeps long device names clear of the next action', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 740 });
+    await page.emulateMedia({ colorScheme: 'light' });
+    const label = 'Office laptop ' + 'x'.repeat(120);
+    let sessions = [...snapshot.sessions, { ...phone, id: 'laptop', label }, phone];
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: { ...snapshot, sessions } }));
+    await page.route('**/account/api/sessions/*', (route) => {
+      const target = new URL(route.request().url()).pathname.split('/').pop();
+      if (target === 'laptop' && route.request().method() === 'DELETE') {
+        sessions = sessions.filter((s) => s.id !== 'laptop');
+      } else if (target === 'revoke-others' && route.request().method() === 'POST') {
+        sessions = sessions.filter((s) => s.current);
+      } else {
+        return route.abort();
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto('/account#sessions');
+    const laptop = page.getByRole('button', { name: 'Revoke session ' + label });
+    const next = page.getByRole('button', { name: 'Revoke session Phone' });
+    const result = page.getByRole('main').getByRole('status');
+    await laptop.press('Enter');
+    await expect(laptop).toHaveCount(0);
+    await expect(result).toBeFocused();
+    await expect(result).toContainText(label);
+    await expect(next).toBeInViewport({ ratio: 1 });
+    const box = await result.boundingBox();
+    const button = await next.boundingBox();
+    expect(box!.y + box!.height).toBeLessThanOrEqual(button!.y);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    await page.keyboard.press('Tab');
+    await expect(next).toBeFocused();
+
+    const others = page.getByRole('button', { name: 'Sign out others' });
+    await others.press('Enter');
+    await expect(next).toHaveCount(0);
+    await expect(others).toBeDisabled();
+    await expect(result).toBeFocused();
+    await expect(result).toHaveText('All other sessions were signed out.');
+    await expect(page.getByText('This session')).toBeVisible();
+  });
+
+  test('a failed sign-out restores the retry button without taking focus back from navigation', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: {
+      ...snapshot, sessions: [...snapshot.sessions, phone]
+    } }));
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    let attempts = 0;
+    await page.route('**/account/api/sessions/*', async (route) => {
+      attempts++;
+      if (attempts === 2) await pending;
+      await route.fulfill({ status: 500, json: { message: 'Please retry.' } });
+    });
+    await page.goto('/account#sessions');
+    const retry = page.getByRole('button', { name: 'Revoke session Phone' });
+    await retry.press('Enter');
+    await expect(page.getByText('Please retry.')).toBeVisible();
+    await expect(retry).toBeFocused();
+    await retry.press('Enter');
+    await expect(retry).toBeDisabled();
+    const picker = page.getByRole('combobox', { name: 'Account section' });
+    await picker.focus();
+    release();
+    await expect(retry).toBeEnabled();
+    await expect(picker).toBeFocused();
+  });
+
   test('section history and refresh errors preserve the last available settings', async ({ page }) => {
     await page.route('**/account/api/portal', (route) => route.fulfill({ json: snapshot }));
     await page.goto('/account#sessions');
