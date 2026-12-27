@@ -1,4 +1,5 @@
 import Foundation
+import Logging
 import SwanCore
 @testable import SwanOAuth
 import SwanSpaces
@@ -111,6 +112,102 @@ final class ManagedSpaceAccessCheckerTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? ManagedSpaceAccessError, .upstreamFailure)
         }
+    }
+
+    func testFailureWarningOmitsSpaceURI() async throws {
+        let logCapture = CapturingLogStore()
+        let logger = Logger(label: "swan.managed-space") { _ in
+            CapturingLogHandler(store: logCapture)
+        }
+        let targetSpace = try space()
+        let checker = RemoteManagedSpaceAccessChecker(
+            resolver: SwanServiceEndpointResolver(documents: StubDocuments(documents: [:])),
+            signer: RecordingIssuer(),
+            policy: try OAuthRemoteFetchPolicy(maximumBodyBytes: 4_096, timeout: 2),
+            transport: NIOPeerPinnedOAuthPostTransport(
+                configuration: try .init(endpointPeers: [:], allowsDynamicPeerSelection: true)
+            ),
+            logger: SwanLog(logger: logger)
+        )
+
+        do {
+            _ = try await checker.checkAccess(
+                space: targetSpace,
+                repo: Self.user,
+                clientID: nil,
+                managingApp: "did:web:absent.example#space"
+            )
+            XCTFail("expected upstream failure")
+        } catch {
+            XCTAssertEqual(error as? ManagedSpaceAccessError, .upstreamFailure)
+        }
+
+        let warnings = logCapture.records.filter { $0.level == .warning }
+        XCTAssertEqual(warnings.count, 1)
+        let warning = try XCTUnwrap(warnings.first)
+        XCTAssertEqual(warning.message, "managing app check failed")
+        XCTAssertNil(warning.metadata["space"])
+        XCTAssertTrue(warning.metadata.isEmpty)
+
+        let forbiddenFragments = [
+            targetSpace.rawValue,
+            targetSpace.authority,
+            targetSpace.spaceType,
+            targetSpace.skey,
+        ]
+        for fragment in forbiddenFragments {
+            XCTAssertFalse(warning.message.contains(fragment), "warning message leaked \(fragment)")
+            for (key, value) in warning.metadata {
+                XCTAssertFalse(key.contains(fragment), "warning metadata key leaked \(fragment)")
+                XCTAssertFalse(value.contains(fragment), "warning metadata value leaked \(fragment)")
+            }
+        }
+    }
+}
+
+private final class CapturingLogStore: @unchecked Sendable {
+    struct Record: Sendable {
+        let level: Logger.Level
+        let message: String
+        let metadata: [String: String]
+    }
+
+    private let lock = NSLock()
+    private var storage: [Record] = []
+
+    var records: [Record] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func append(_ record: Record) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.append(record)
+    }
+}
+
+private struct CapturingLogHandler: LogHandler {
+    let store: CapturingLogStore
+    var logLevel: Logger.Level = .trace
+    var metadata: Logger.Metadata = [:]
+
+    subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+        get { metadata[key] }
+        set { metadata[key] = newValue }
+    }
+
+    func log(event: LogEvent) {
+        var merged = metadata
+        if let explicitMetadata = event.metadata {
+            merged.merge(explicitMetadata) { _, new in new }
+        }
+        store.append(.init(
+            level: event.level,
+            message: event.message.description,
+            metadata: merged.mapValues(\.description)
+        ))
     }
 }
 

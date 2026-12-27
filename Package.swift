@@ -282,6 +282,7 @@ let package = Package(
                 .product(name: "PetrelPLC", package: "Petrel"),
                 .product(name: "PetrelCrypto", package: "Petrel"),
                 .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "Logging", package: "swift-log"),
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOEmbedded", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),
