@@ -67,6 +67,12 @@
     }
   }
 
+  async function retryInitialLoad() {
+    await loadPortal();
+    // The retry button disappears on success, even when the URL has no hash.
+    if ($portal.snapshot) await showSection(sectionFromUrl());
+  }
+
   function sectionFromUrl(): NavigationSection {
     const hash = window.location.hash.slice(1);
     return SECTIONS.find(({ id }) => id === hash)?.id ?? 'overview';
@@ -159,7 +165,7 @@
         {#if $portal.error}
           <div class="alert alert-error text-sm" role="alert">
             <span>{$portal.error}</span>
-            <button type="button" class="btn btn-xs btn-outline" onclick={loadPortal}>Retry</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick={retryInitialLoad}>Retry</button>
           </div>
         {/if}
 
