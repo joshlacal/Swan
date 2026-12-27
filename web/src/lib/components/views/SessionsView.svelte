@@ -33,7 +33,9 @@
     error = '';
     return async () => {
       await tick();
-      if (!hadFocus || document.activeElement !== document.body || !feedback?.isConnected) return;
+      // WebKit can still report the disabled action as focused until the next paint.
+      const active = document.activeElement;
+      if (!hadFocus || (active !== document.body && active !== button) || !feedback?.isConnected) return;
       // Never put focus automatically on another destructive action.
       if (error && !success && button.isConnected && !button.disabled) button.focus();
       else feedback.focus();
