@@ -1,5 +1,6 @@
 import Crypto
 import Foundation
+import PetrelCrypto
 import SwanAccounts
 import SwanCore
 import SwanStorage
@@ -967,12 +968,17 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
             } catch {
                 throw SwanAccountPortalServiceError.forbidden
             }
+            guard let preservingDigest = Hex.decode(session.sessionID.rawValue),
+                  preservingDigest.count == 32 else {
+                throw SwanAccountPortalServiceError.unauthorized
+            }
             let outcome: DurableAccountDirectory.PasswordChangeOutcome
             do {
                 outcome = try await changer.changePassword(
                     did: account.did,
                     currentPassword: request.currentPassword,
                     newPassword: request.newPassword,
+                    preservingManagementSessionDigest: preservingDigest,
                     now: now
                 )
             } catch {
@@ -982,14 +988,6 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
             case .changed: break
             case .rejected: throw SwanAccountPortalServiceError.unauthorized
             case .invalidPassword: throw SwanAccountPortalServiceError.invalidRequest
-            }
-            // A changed password ends every other management session. The
-            // credential is already replaced, so a revocation failure is
-            // reported as its own outcome instead of as success.
-            do {
-                try await sessions.revokeOthers(accountDID: account.did, except: context.sessionID, now: now)
-            } catch {
-                return .init(message: Self.passwordChangedSessionsRemainMessage, accountDID: account.did)
             }
             return .init(message: Self.passwordChangedMessage, accountDID: account.did)
         case "logout":
@@ -1269,8 +1267,6 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
     }
 
     static let passwordChangedMessage = "Password changed"
-    static let passwordChangedSessionsRemainMessage =
-        "Password changed, but other sessions could not be signed out. Sign them out under Sessions."
 
     private struct PasswordChangeRequest: Decodable {
         let currentPassword: String

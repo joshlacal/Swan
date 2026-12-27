@@ -64,7 +64,9 @@
     revokingOthers = true;
     try {
       await api.revokeOtherSessions();
-      reportSuccess('All other sessions were signed out.');
+      reportSuccess(
+        'All other management and legacy sessions were signed out. Connected OAuth apps are managed in Connected apps.'
+      );
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
     } catch (err: any) {
@@ -100,7 +102,7 @@
       </div>
 
       <p class="text-sm text-base-content/70">
-        Review signed-in browsers and apps. Revoking a session signs that client out.
+        Review signed-in browsers and legacy clients. Connected OAuth apps are managed in Connected apps.
       </p>
 
       <div

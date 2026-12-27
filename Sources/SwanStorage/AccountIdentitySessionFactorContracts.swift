@@ -475,6 +475,9 @@ public protocol ManagementSessionStore: Sendable {
     func createManagementSession(_ session: ManagementSessionMetadata, sessionDigest: Data, csrfDigest: Data, now: Date) async throws
     func managementSession(digest: Data, now: Date) async throws -> ManagementSessionMetadata?
     func revokeManagementSession(digest: Data, now: Date) async throws
+    /// Atomically revokes all other management sessions and all legacy session
+    /// families/tokens for the account while preserving `sessionID`. Connected
+    /// OAuth token families remain untouched.
     func revokeOtherManagementSessions(accountDID: String, except sessionID: ManagementSessionID, now: Date) async throws
     func purgeExpiredManagementSessions(now: Date) async throws
 

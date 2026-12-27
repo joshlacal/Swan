@@ -846,6 +846,7 @@ private actor LoginShapeAccountStore: AccountControlStore {
         did _: String,
         expectedVerifier _: String,
         replacementVerifier _: String,
+        preservingManagementSessionDigest _: Data?,
         now _: Date
     ) async throws -> AccountCredentialReplacement {
         .unchanged
