@@ -68,7 +68,12 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (!isOpen) return;
+    if (!isOpen || e.defaultPrevented) return;
+
+    // A verification dialog can open above the submitting form. Only the
+    // dialog containing the event target should handle its keyboard input.
+    const owner = e.target instanceof Element ? e.target.closest('[role="dialog"]') : null;
+    if (owner && owner !== dialogElement) return;
 
     if (e.key === 'Escape' && closeOnEscape && !preventClose) {
       e.preventDefault();
@@ -77,11 +82,7 @@
       return;
     }
 
-    if (e.key === 'Tab' && dialogElement && !e.defaultPrevented) {
-      // A verification dialog can open above the submitting form. Only the
-      // dialog containing the event target should handle its keyboard input.
-      const owner = e.target instanceof Element ? e.target.closest('[role="dialog"]') : null;
-      if (owner && owner !== dialogElement) return;
+    if (e.key === 'Tab' && dialogElement) {
 
       const focusables = dialogElement.querySelectorAll<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])'

@@ -26,8 +26,31 @@ env:
   IMAGE: ghcr.io/joshlacal/swan
 
 jobs:
+  npm-audit:
+    name: Audit npm dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Audit web dependencies
+        working-directory: web
+        run: npm audit --audit-level=high
+
+      - name: Audit browser CSS tooling dependencies
+        working-directory: Scripts/browser-css-tooling
+        run: npm audit --audit-level=high
+
+      - name: Audit upstream scope goldens dependencies
+        working-directory: Scripts/upstream-scope-goldens
+        run: npm audit --audit-level=high
+
   build:
     name: Build (no publish)
+    needs: npm-audit
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -56,6 +79,7 @@ jobs:
 
   publish:
     name: Build, publish and attest
+    needs: npm-audit
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
