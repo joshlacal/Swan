@@ -47,23 +47,35 @@
     SECTIONS.find((s) => s.id === $portal.activeTab) ?? SECTIONS[0]
   );
 
+  let pendingLoad = $state<symbol>();
+
   async function loadPortal() {
+    // Refresh is available across sections. A slower request must not replace
+    // a newer result or a snapshot updated by a different account action.
+    const load = Symbol();
+    pendingLoad = load;
+    const initial = $portal.snapshot;
+    const isCurrent = () => pendingLoad === load && $portal.snapshot === initial;
+
     portal.setLoading(true);
     portal.setError(null);
     try {
       await bootstrap();
       const snapshot = await api.fetchSnapshot();
-      portal.setSnapshot(snapshot);
+      if (isCurrent()) portal.setSnapshot(snapshot);
     } catch (caught) {
       // The API throws a structured response even for an ordinary signed-out visit.
       const signedOut = caught && typeof caught === 'object' && 'status' in caught && caught.status === 401;
       if (signedOut) {
         portal.reset();
-      } else {
+      } else if (isCurrent()) {
         portal.setError('Couldn’t load your account. Check your connection and try again.');
       }
     } finally {
-      portal.setLoading(false);
+      if (pendingLoad === load) {
+        pendingLoad = undefined;
+        portal.setLoading(false);
+      }
     }
   }
 
@@ -268,8 +280,10 @@
     <main class="min-w-0">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
         <h1 bind:this={heading} tabindex="-1" class="section-title">{currentSection.label}</h1>
-        <button type="button" class="btn btn-ghost gap-2 px-2" onclick={loadPortal} aria-label="Refresh data">
-          {#if $portal.lastUpdated}
+        <button type="button" class="btn btn-ghost gap-2 px-2" onclick={loadPortal} aria-label="Refresh data" aria-busy={!!pendingLoad}>
+          {#if pendingLoad}
+            <span class="text-xs font-normal">Refreshing…</span>
+          {:else if $portal.lastUpdated}
             <span class="text-xs text-base-content/75 font-normal">
               Updated {new Date($portal.lastUpdated).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
             </span>
