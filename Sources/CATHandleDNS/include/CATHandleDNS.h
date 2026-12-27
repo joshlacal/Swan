@@ -24,4 +24,16 @@ int swan_at_handle_parse_txt_response(
     size_t output_capacity
 );
 
+/// Validates the byte length returned by a resolver query against the
+/// allocated answer buffer capacity before parsing the wire response.
+/// Returns bytes written, -1 for a negative lookup result, or -2 for
+/// zero-length, over-bound, or malformed DNS data.
+int swan_at_handle_parse_query_txt_result(
+    const uint8_t *answer,
+    size_t answer_capacity,
+    int answer_length,
+    uint8_t *output,
+    size_t output_capacity
+);
+
 #endif
