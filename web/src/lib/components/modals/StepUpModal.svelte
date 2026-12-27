@@ -125,12 +125,12 @@
   onClose={() => stepup.cancelStepUp()}
 >
   {#if allowedFactors.length > 1}
-    <div class="join w-full mb-4" role="tablist" aria-label="Verification method">
+    <div class="verification-methods mb-4" role="tablist" aria-label="Verification method">
       {#each allowedFactors as factor}
         <button
           type="button"
           role="tab"
-          class="btn join-item flex-1 btn-sm {selectedFactor === factor ? 'btn-active btn-neutral' : 'btn-ghost'}"
+          class="btn btn-sm {selectedFactor === factor ? 'btn-active btn-neutral' : 'btn-ghost'}"
           aria-selected={selectedFactor === factor}
           disabled={loading}
           onclick={() => stepup.selectFactor(factor)}
@@ -262,3 +262,32 @@
     {/if}
   </div>
 </Modal>
+
+<style>
+  .verification-methods {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .375rem;
+  }
+
+  .verification-methods .btn {
+    flex: 1 1 max-content;
+    height: auto;
+    min-height: 44px;
+    padding: .375rem .5rem;
+    overflow-wrap: normal;
+    white-space: normal;
+  }
+
+  @media (max-width: 30rem) {
+    .verification-methods .btn {
+      flex-basis: 100%;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .verification-methods [aria-selected="true"] {
+      border: 3px solid Highlight;
+    }
+  }
+</style>
