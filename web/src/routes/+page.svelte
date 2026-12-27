@@ -72,12 +72,18 @@
     return SECTIONS.find(({ id }) => id === hash)?.id ?? 'overview';
   }
 
+  // Back and Forward can change the hash while a dialog owns focus.
+  // Keep its opener mounted and apply only the last destination on close.
+  let pendingSection = $state<NavigationSection>();
+  $effect(() => {
+    if (!pendingSection || $modals.active) return;
+    const section = pendingSection;
+    pendingSection = undefined;
+    if ($portal.snapshot && section !== $portal.activeTab) void showSection(section);
+  });
+
   onMount(() => {
-    const syncSection = () => {
-      if ($portal.snapshot && sectionFromUrl() !== $portal.activeTab) {
-        void showSection(sectionFromUrl());
-      }
-    };
+    const syncSection = () => { pendingSection = sectionFromUrl(); };
     window.addEventListener('hashchange', syncSection);
     void loadPortal().then(syncSection);
     return () => window.removeEventListener('hashchange', syncSection);
