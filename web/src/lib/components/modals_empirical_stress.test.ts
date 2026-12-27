@@ -7,7 +7,7 @@ import {
   generateQrSvgPath,
   generateQrMatrix
 } from '../qrcode';
-import { api, accountFetch, setCSRF } from '../api';
+import { api, accountFetch, fetchPublicRepository, setCSRF } from '../api';
 import { portal, currentAccount } from '../stores/portal';
 import { modals, activeModal } from '../stores/modals';
 import { toasts } from '../stores/toasts';
@@ -586,132 +586,32 @@ describe('Empirical Adversarial Stress & Verification Suite: Parameterized Modal
   });
 
   // =========================================================================
-  // 7. Export Modal Polling Interval & Teardown Lifecycle (`ExportModal.svelte`)
+  // 7. Public repository export
   // =========================================================================
-  describe('7. Export Modal Polling Interval, State Transitions & Teardown', () => {
-    beforeEach(() => {
-      vi.useFakeTimers();
+  describe('7. Public repository export', () => {
+    it.each([
+      [503, 'application/vnd.ipld.car', 'unavailable'],
+      [206, 'application/vnd.ipld.car', 'partial'],
+      [200, 'application/json', '{}'],
+      [200, 'text/html', '<html></html>'],
+      [200, 'application/vnd.ipld.car', '']
+    ] as const)('rejects invalid download (%s %s)', async (status, type, body) => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(body, { status, headers: { 'Content-Type': type } })
+      );
+      await expect(fetchPublicRepository('did:plc:fixture', new AbortController().signal)).rejects.toThrow();
     });
 
-    afterEach(() => {
-      vi.useRealTimers();
-    });
-
-    it('polls status every 2500ms and transitions to ready when archive is compiled', async () => {
-      let pollCount = 0;
-      let stage: 'idle' | 'requesting' | 'polling' | 'ready' | 'error' = 'idle';
-      let exportData: any = null;
-      let pollTimer: any = null;
-
-      function stopPolling() {
-        if (pollTimer) {
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
-      }
-
-      function startPolling() {
-        stopPolling();
-        pollTimer = setInterval(async () => {
-          pollCount++;
-          if (pollCount >= 3) {
-            stage = 'ready';
-            exportData = { id: 'exp_999', status: 'ready', downloadUrl: '/account/api/export/download' };
-            stopPolling();
-          } else {
-            stage = 'polling';
-            exportData = { id: 'exp_999', status: 'pending' };
-          }
-        }, 2500);
-      }
-
-      // Start polling
-      startPolling();
-      expect(pollTimer).not.toBeNull();
-      expect(pollCount).toBe(0);
-
-      // Advance 2500ms -> 1st poll
-      await vi.advanceTimersByTimeAsync(2500);
-      expect(pollCount).toBe(1);
-      expect(stage).toBe('polling');
-      expect(exportData?.status).toBe('pending');
-      expect(pollTimer).not.toBeNull();
-
-      // Advance 2500ms -> 2nd poll
-      await vi.advanceTimersByTimeAsync(2500);
-      expect(pollCount).toBe(2);
-      expect(stage).toBe('polling');
-      expect(pollTimer).not.toBeNull();
-
-      // Advance 2500ms -> 3rd poll (ready)
-      await vi.advanceTimersByTimeAsync(2500);
-      expect(pollCount).toBe(3);
-      expect(stage).toBe('ready');
-      expect(exportData?.status).toBe('ready');
-      expect(pollTimer).toBeNull(); // Cleaned up
-
-      // Advance further -> no additional polls fire
-      await vi.advanceTimersByTimeAsync(10000);
-      expect(pollCount).toBe(3);
-    });
-
-    it('teardown immediately clears polling timer on modal close or unmount', async () => {
-      let pollTimer: any = null;
-      let pollFired = 0;
-
-      function stopPolling() {
-        if (pollTimer) {
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
-      }
-
-      function startPolling() {
-        stopPolling();
-        pollTimer = setInterval(() => {
-          pollFired++;
-        }, 2500);
-      }
-
-      startPolling();
-      expect(pollTimer).not.toBeNull();
-
-      // Advance 1000ms (before first poll)
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(pollFired).toBe(0);
-
-      // Unmount / close modal
-      stopPolling();
-      expect(pollTimer).toBeNull();
-
-      // Advance 10000ms past multiple intervals
-      await vi.advanceTimersByTimeAsync(10000);
-      expect(pollFired).toBe(0); // Zero polls fired
-    });
-
-    it('stops polling and transitions to error when status is failed', async () => {
-      let stage = 'polling';
-      let pollTimer: any = null;
-      let errorMessage = '';
-
-      function stopPolling() {
-        if (pollTimer) {
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
-      }
-
-      pollTimer = setInterval(() => {
-        // Simulate failure from server
-        stage = 'error';
-        errorMessage = 'Data export generation failed. Please try again.';
-        stopPolling();
-      }, 2500);
-
-      await vi.advanceTimersByTimeAsync(2500);
-      expect(stage).toBe('error');
-      expect(errorMessage).toBe('Data export generation failed. Please try again.');
-      expect(pollTimer).toBeNull();
+    it('keeps the DID in one parameter and forwards cancellation without account credentials', async () => {
+      const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('fixture', { headers: { 'Content-Type': 'application/vnd.ipld.car; version=1' } })
+      );
+      const { signal } = new AbortController();
+      const file = await fetchPublicRepository('did:web:host.test%3A4443:reader', signal);
+      expect(await file.text()).toBe('fixture');
+      expect(fetch).toHaveBeenCalledWith('/xrpc/com.atproto.sync.getRepo?did=did%3Aweb%3Ahost.test%253A4443%3Areader', {
+        credentials: 'omit', redirect: 'error', signal
+      });
     });
   });
 
