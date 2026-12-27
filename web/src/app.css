@@ -57,11 +57,52 @@
 }
 @media (min-width: 48rem) {
   .portal-layout {
-    grid-template-columns: 14rem minmax(0, 1fr);
+    grid-template-columns: min(14rem, 45%) minmax(0, 1fr);
     gap: clamp(1.5rem, 4vw, 4rem);
     padding-top: 2.5rem;
   }
 }
+/* Size headings and rows against the space left after navigation, including
+   when larger text makes the content column narrower than a phone. */
+.portal-layout main {
+  container: account-main / inline-size;
+}
+.section-title {
+  font-size: clamp(1.5rem, 17cqi, 2rem);
+}
+@container account-main (width < 24rem) {
+  .card-body .flex.justify-between,
+  .card-border .flex:has(> h3) {
+    flex-wrap: wrap;
+  }
+  .card-body .grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container account-main (width < 18rem) {
+  .card-body, .card-border,
+  .portal-layout .view-viewport :is(.identity-panel, .access-row) {
+    padding-inline: 4cqi;
+  }
+  .portal-layout .view-viewport .access-row {
+    grid-template-columns: auto 1fr auto;
+  }
+  .access-row > span:first-of-type {
+    grid-area: 1 / 1 / 2 / -1;
+  }
+  main .btn {
+    max-width: 100%;
+    height: auto;
+    padding-block: .375rem;
+    white-space: normal;
+  }
+}
+@container account-main (width < 12rem) {
+  .view-viewport h2 {
+    font-size: 1rem;
+  }
+}
+
 .section-link {
   display: flex;
   align-items: center;
