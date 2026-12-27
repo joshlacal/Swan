@@ -1,14 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { api, accountFetch, setCSRF, setStepUpHandler } from '../../src/lib/api';
+import { api, setCSRF, setStepUpHandler } from '../../src/lib/api';
 import {
   portal,
-  currentAccount,
-  currentIdentity,
-  activeSessions,
-  activeApps,
-  activePasswords,
-  activeFactors
 } from '../../src/lib/stores/portal';
 import { modals, activeModal } from '../../src/lib/stores/modals';
 import { toasts } from '../../src/lib/stores/toasts';

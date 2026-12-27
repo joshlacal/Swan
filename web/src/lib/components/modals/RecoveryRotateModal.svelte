@@ -51,9 +51,9 @@
         error = 'No recovery codes returned.';
         stage = 'confirm';
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       stage = 'confirm';
-      error = err.message || 'Failed to rotate recovery codes.';
+      error = (err as { message?: string })?.message || 'Failed to rotate recovery codes.';
     }
   }
 
@@ -112,7 +112,7 @@
       </div>
 
       <div bind:this={codeList} class="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-sm p-3 bg-base-200/50 border border-base-300 rounded" role="region" aria-label="Recovery codes list">
-        {#each codes as code, i}
+        {#each codes as code, i (`${i}-${code}`)}
           <div class="flex items-center gap-2 p-1.5 bg-base-100 rounded">
             <span class="text-xs text-base-content/50">{String(i + 1).padStart(2, '0')}.</span>
             <code class="min-w-0 break-all font-semibold">{code}</code>

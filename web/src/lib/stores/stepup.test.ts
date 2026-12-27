@@ -3,7 +3,6 @@ import { get } from 'svelte/store';
 import { stepup } from './stepup';
 import { modals } from './modals';
 import { portal } from './portal';
-import { accountFetch, setCSRF, setStepUpHandler } from '../api';
 
 describe('Step-Up Re-Authentication Store (stepup.ts)', () => {
   beforeEach(() => {

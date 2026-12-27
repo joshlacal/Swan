@@ -37,7 +37,7 @@ describe('Tier 1 - F19: Production Build & Deployment', () => {
 
   it('T1-F19-04: Security cookie policies enforce SameSite=Strict and Secure flags', async () => {
     const env = setupTestEnv({ authenticated: false });
-    const backend = env.backend;
+    const _backend = env.backend;
 
     const resp = await fetch('/account/api/bootstrap');
     const setCookie = resp.headers.get('set-cookie');

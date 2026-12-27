@@ -20,8 +20,8 @@
       toasts.success('Domain verification claim validated successfully.');
       const snapshot = await api.fetchSnapshot();
       portal.setSnapshot(snapshot);
-    } catch (err: any) {
-      toasts.error(err.message || 'Domain reverification check failed.');
+    } catch (err: unknown) {
+      toasts.error((err as { message?: string })?.message || 'Domain reverification check failed.');
     } finally {
       reverifying = false;
     }

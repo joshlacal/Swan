@@ -126,7 +126,7 @@ describe('Tier 1 - F18: Opaque-Box E2E Verifications', () => {
   it('T1-F18-05: Opaque journey: query active sessions -> revoke single remote session -> bulk revoke others', async () => {
     // Seed extra sessions
     const sess1 = backend.createSession(session.accountDID, { label: 'Remote iPhone', activeCookie: false });
-    const sess2 = backend.createSession(session.accountDID, { label: 'Remote Chrome', activeCookie: false });
+    const _sess2 = backend.createSession(session.accountDID, { label: 'Remote Chrome', activeCookie: false });
 
     // 1. Query sessions in snapshot
     const snap = await api.fetchSnapshot();

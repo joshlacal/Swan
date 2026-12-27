@@ -1,10 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   accountFetch,
-  api,
   bootstrap,
   getCSRF,
-  readError,
   setCSRF,
   setStepUpHandler
 } from '../../../src/lib/api';

@@ -18,13 +18,6 @@
 
   const accountHandle = $derived($currentAccount?.handle || 'alice.swan.place');
 
-  const expectedPhrase = $derived.by(() => {
-    if (mode === 'delete') {
-      return 'DELETE';
-    }
-    return accountHandle;
-  });
-
   const isConfirmed = $derived.by(() => {
     const input = confirmInput.trim();
     if (mode === 'delete') {
@@ -60,8 +53,8 @@
       if (typeof window !== 'undefined') {
         window.location.href = '/account';
       }
-    } catch (err: any) {
-      error = err.message || 'Failed to deactivate account.';
+    } catch (err: unknown) {
+      error = (err as { message?: string })?.message || 'Failed to deactivate account.';
       submitting = false;
     }
   }
@@ -81,8 +74,8 @@
       if (typeof window !== 'undefined') {
         window.location.href = '/account';
       }
-    } catch (err: any) {
-      error = err.message || 'Failed to delete account.';
+    } catch (err: unknown) {
+      error = (err as { message?: string })?.message || 'Failed to delete account.';
       submitting = false;
     }
   }

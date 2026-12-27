@@ -3,7 +3,6 @@ import { get } from 'svelte/store';
 import {
   accountFetch,
   api,
-  bootstrap,
   getCSRF,
   readError,
   setCSRF,
@@ -35,7 +34,7 @@ describe('Empirical Adversarial Challenge Suite (Milestone 1)', () => {
 
     it('concurrent mutations only perform bootstrap once per race condition or reuse properly', async () => {
       let bootstrapCallCount = 0;
-      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, _init) => {
         const url = String(input);
         if (url === '/account/api/bootstrap') {
           bootstrapCallCount++;

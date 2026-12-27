@@ -11,8 +11,8 @@
   let {
     size = 20,
     color,
-    trackColor,
-    borderWidth,
+    trackColor: _trackColor,
+    borderWidth: _borderWidth,
     label = 'Loading…',
     class: className = ''
   }: Props = $props();

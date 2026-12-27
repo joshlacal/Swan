@@ -302,12 +302,12 @@
         value={$portal.activeTab}
         onchange={(event) => handleSelectSection(event.currentTarget.value as NavigationSection, 'picker')}
       >
-        {#each SECTIONS as section}
+        {#each SECTIONS as section (section.id)}
           <option value={section.id}>{section.label}</option>
         {/each}
       </select>
       <div class="hidden md:grid gap-1">
-        {#each SECTIONS as section}
+        {#each SECTIONS as section (section.id)}
           <button
             type="button"
             class="section-link"
@@ -393,7 +393,7 @@
 
   <DidWebModal
     isOpen={$modals.active?.type === 'did-web' || modals.isOpen('did-web')}
-    initialMode={$modals.active?.payload?.mode ?? $modals.active?.payload?.initialMode ?? 'new'}
+    initialMode={($modals.active?.payload?.mode ?? $modals.active?.payload?.initialMode ?? 'new') as 'new' | 'rotate' | 'remove'}
     onClose={() => modals.close('did-web')}
   />
 

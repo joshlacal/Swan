@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { accountFetch, api, bootstrap, getCSRF, readError, setCSRF, setStepUpHandler } from '../../../src/lib/api';
+import { accountFetch, api, bootstrap, getCSRF, setCSRF, setStepUpHandler } from '../../../src/lib/api';
 import type { ApiError } from '../../../src/lib/types';
 import type { MockSession } from '../harness/mock-backend';
 import { setupTestEnv, teardownTestEnv } from '../harness/test-env';
@@ -184,10 +184,10 @@ describe('Tier 5 Adversarial: CSRF, CORS, Origin Spoofing & Verb Routing Securit
     expect(getCSRF()).toBe('stale_csrf_token_abc');
 
     // Simulate server rejecting stale token once, then client re-bootstrapping
-    let attempt = 0;
+    let _attempt = 0;
     backend.addInterceptor((req) => {
       if (req.url.includes('/account/api/sessions/revoke-others')) {
-        attempt++;
+        _attempt++;
         const reqCsrf = req.headers['x-swan-csrf'] || req.headers['X-Swan-CSRF'];
         if (reqCsrf === 'stale_csrf_token_abc') {
           return {

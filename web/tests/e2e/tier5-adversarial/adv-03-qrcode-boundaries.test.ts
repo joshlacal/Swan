@@ -9,7 +9,6 @@ import {
   getVersionBch,
   gfMul,
   rsEncode,
-  VERSION_TABLE
 } from '../../../src/lib/qrcode';
 
 describe('Tier 5 Adversarial - Suite 03: QR Code Boundaries & SVG Sanitization', () => {

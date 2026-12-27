@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import { api, accountFetch, setCSRF, setStepUpHandler, readError } from '../../src/lib/api';
+import { api, setCSRF, setStepUpHandler } from '../../src/lib/api';
 import {
   portal,
   currentAccount,
@@ -486,10 +486,10 @@ describe('Empirical Adversarial Stress Suite: Challenger M4 (Iteration 2)', () =
     it('toasts store supports all levels (info, success, warning, error) with auto-dismiss and manual dismiss', () => {
       toasts.clear();
 
-      const id1 = toasts.info('Info note');
+      const _id1 = toasts.info('Info note');
       const id2 = toasts.success('Operation succeeded');
-      const id3 = toasts.warning('Warning notice');
-      const id4 = toasts.error('Critical failure');
+      const _id3 = toasts.warning('Warning notice');
+      const _id4 = toasts.error('Critical failure');
 
       let currentToasts = get(toasts);
       expect(currentToasts).toHaveLength(4);
@@ -515,11 +515,11 @@ describe('Empirical Adversarial Stress Suite: Challenger M4 (Iteration 2)', () =
   // =========================================================================
   describe('R4. Step-Up Interception, Receipt Passing & Cancellation Resilience', () => {
     it('intercepts 403 step-up response on deletePasskey, prompts step-up, and replays with receipt token', async () => {
-      let challengeCount = 0;
+      let _challengeCount = 0;
       backend.addInterceptor((req) => {
         const stepUpToken = (req.headers as any)['x-swan-step-up'] || (req.headers as any)['X-Swan-Step-Up'];
         if (req.method === 'DELETE' && req.url.includes('f-passkey-alpha') && !stepUpToken) {
-          challengeCount++;
+          _challengeCount++;
           return {
             status: 403,
             headers: { 'Content-Type': 'application/json' },

@@ -33,7 +33,7 @@ RUN apt-get update \
 WORKDIR /workspace
 COPY Swan /workspace/Swan
 WORKDIR /workspace/Swan
-RUN swift build -c release --product swan
+RUN SWAN_LOCAL_INTEGRATION=0 swift build -c release --product swan --disable-automatic-resolution
 
 FROM swift:6.1-jammy@sha256:12be34a341945adb64914405ed7b568fcb2d35edbd63a3755007e47dce59456e AS runtime
 RUN apt-get update \

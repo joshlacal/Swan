@@ -58,7 +58,7 @@ let package = Package(
         .package(url: "https://github.com/swift-server/async-http-client.git", exact: "1.36.0"),
         .package(url: "https://github.com/vapor/sqlite-nio.git", exact: "1.12.10"),
         .package(url: "https://github.com/swift-server/swift-service-lifecycle.git", exact: "2.11.0"),
-        .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0"),
+        .package(url: "https://github.com/apple/swift-argument-parser.git", exact: "1.8.2"),
         .package(url: "https://github.com/apple/swift-crypto.git", exact: "3.15.1"),
         // The notification connector owns the TCP/TLS connection so it can
         // pin and report the actual peer. Keep these direct pins aligned with
@@ -66,7 +66,9 @@ let package = Package(
         // import from the HTTP server.
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.3"),
         .package(url: "https://github.com/apple/swift-nio-ssl.git", exact: "2.37.2"),
-        .package(url: "https://github.com/apple/swift-log.git", from: "1.6.0"),
+        // Pinned to 1.15.1 (latest Swift 6.1-compatible release; >= 1.16.0
+        // requires swift-tools-version 6.2 and fails locked Swift 6.1 builds).
+        .package(url: "https://github.com/apple/swift-log.git", exact: "1.15.1"),
         // Direct dependency for the SwanCLITests composition tests (Task 1):
         // the credential-isolation assertions steer `atproto-proxy` headers,
         // which requires `HTTPField.Name` from HTTPTypes. Pinned to the

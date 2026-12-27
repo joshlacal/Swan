@@ -399,7 +399,7 @@ describe('OTPAuth URI Helper & Base32 Secret Generator', () => {
   it('generateBase32Secret throws a fixed error when crypto.getRandomValues is unavailable', () => {
     const originalCrypto = globalThis.crypto;
     try {
-      // @ts-ignore
+      // @ts-expect-error intentionally removing global crypto to verify fail-closed behavior
       delete globalThis.crypto;
       expect(() => generateBase32Secret(20)).toThrow(/Web Crypto/);
     } finally {

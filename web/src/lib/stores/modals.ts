@@ -3,7 +3,13 @@ import type { ModalType } from '../types';
 
 export type { ModalType } from '../types';
 
-export interface ModalInstance<T = any> {
+export interface ModalPayload {
+  mode?: string;
+  initialMode?: 'new' | 'rotate' | 'remove';
+  [key: string]: unknown;
+}
+
+export interface ModalInstance<T = ModalPayload> {
   id: string;
   type: ModalType;
   payload?: T;
@@ -29,7 +35,7 @@ function createModalsStore() {
     return `modal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   }
 
-  function open<T = any>(type: ModalType, payload?: T, options?: { title?: string }): string {
+  function open<T = ModalPayload>(type: ModalType, payload?: T, options?: { title?: string }): string {
     const id = generateId();
     const instance: ModalInstance<T> = {
       id,
@@ -40,16 +46,17 @@ function createModalsStore() {
     };
 
     update(() => {
+      const stored = instance as ModalInstance;
       return {
-        active: instance,
-        stack: [instance]
+        active: stored,
+        stack: [stored]
       };
     });
 
     return id;
   }
 
-  function push<T = any>(type: ModalType, payload?: T, options?: { title?: string }): string {
+  function push<T = ModalPayload>(type: ModalType, payload?: T, options?: { title?: string }): string {
     const id = generateId();
     const instance: ModalInstance<T> = {
       id,
@@ -60,9 +67,10 @@ function createModalsStore() {
     };
 
     update((state) => {
-      const stack = [...state.stack, instance];
+      const stored = instance as ModalInstance;
+      const stack = [...state.stack, stored];
       return {
-        active: instance,
+        active: stored,
         stack
       };
     });

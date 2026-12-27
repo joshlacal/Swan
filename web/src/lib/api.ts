@@ -149,7 +149,7 @@ export async function accountFetch<T>(
 
 export async function readError(response: Response): Promise<ApiError> {
   try {
-    const body = (await response.json()) as Record<string, any>;
+    const body = (await response.json()) as { code?: string; error?: string; message?: string };
     const code =
       body.code ??
       body.error ??

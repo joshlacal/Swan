@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { accountFetch, api, setCSRF, setStepUpHandler } from '../../../src/lib/api';
+import { api, setCSRF, setStepUpHandler } from '../../../src/lib/api';
 import type { ApiError } from '../../../src/lib/types';
 import type { MockSession } from '../harness/mock-backend';
 import { setupTestEnv, teardownTestEnv } from '../harness/test-env';

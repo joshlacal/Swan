@@ -3,15 +3,12 @@ import { get } from 'svelte/store';
 import {
   generateBase32Secret,
   generateOtpauthUri,
-  generateQrSvg,
-  generateQrSvgPath,
-  generateQrMatrix
 } from '../qrcode';
-import { api, accountFetch, fetchPublicRepository, setCSRF } from '../api';
+import { api, fetchPublicRepository, setCSRF } from '../api';
 import { portal, currentAccount } from '../stores/portal';
-import { modals, activeModal } from '../stores/modals';
+import { modals } from '../stores/modals';
 import { toasts } from '../stores/toasts';
-import { APP_PASSWORD_SCOPES, type AppPasswordScope } from '../types';
+import { APP_PASSWORD_SCOPES } from '../types';
 import { setupTestEnv, teardownTestEnv, createMockPublicKeyCredential, mockWebAuthnCreate } from '../../../tests/e2e/harness/test-env';
 import type { MockSwanBackend, MockSession } from '../../../tests/e2e/harness/mock-backend';
 
@@ -118,7 +115,7 @@ describe('Empirical Adversarial Stress & Verification Suite: Parameterized Modal
     it('focus trapping on empty modal (0 focusables) does not crash or throw', () => {
       const focusables: HTMLElement[] = [];
       let prevented = false;
-      const e = {
+      const _e = {
         key: 'Tab',
         shiftKey: false,
         preventDefault: () => { prevented = true; }
@@ -765,7 +762,7 @@ describe('Empirical Adversarial Stress & Verification Suite: Parameterized Modal
       const mathRandomSpy = vi.spyOn(Math, 'random');
       const originalCrypto = globalThis.crypto;
       try {
-        // @ts-ignore
+        // @ts-expect-error intentionally removing global crypto to verify fail-closed behavior
         delete globalThis.crypto;
         expect(() => generateBase32Secret(20)).toThrow(/Web Crypto/);
         expect(mathRandomSpy).not.toHaveBeenCalled();

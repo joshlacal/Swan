@@ -112,12 +112,17 @@ function getNavigator(): Navigator | undefined {
   return undefined;
 }
 
-function getPublicKeyCredential(): any {
-  if (typeof window !== 'undefined' && (window as any).PublicKeyCredential) {
-    return (window as any).PublicKeyCredential;
+interface PublicKeyCredentialStatic {
+  isUserVerifyingPlatformAuthenticatorAvailable?: () => Promise<boolean>;
+}
+
+function getPublicKeyCredential(): PublicKeyCredentialStatic | undefined {
+  if (typeof window !== 'undefined' && 'PublicKeyCredential' in window) {
+    return (window as unknown as { PublicKeyCredential?: PublicKeyCredentialStatic }).PublicKeyCredential;
   }
-  if (typeof (globalThis as any).PublicKeyCredential !== 'undefined') {
-    return (globalThis as any).PublicKeyCredential;
+  const globalPkc = (globalThis as unknown as { PublicKeyCredential?: PublicKeyCredentialStatic }).PublicKeyCredential;
+  if (typeof globalPkc !== 'undefined') {
+    return globalPkc;
   }
   return undefined;
 }
@@ -237,13 +242,18 @@ export async function performPasskeyRegistration(
   const response = credential.response as AuthenticatorAttestationResponse;
   let authDataBytes: Uint8Array;
 
-  if (typeof (response as any).getAuthenticatorData === 'function') {
-    authDataBytes = new Uint8Array((response as any).getAuthenticatorData());
+  const extResponse = response as AuthenticatorAttestationResponse & {
+    getAuthenticatorData?: () => ArrayBuffer;
+    getTransports?: () => string[];
+  };
+
+  if (typeof extResponse.getAuthenticatorData === 'function') {
+    authDataBytes = new Uint8Array(extResponse.getAuthenticatorData());
   } else {
     authDataBytes = extractAuthDataFromAttestationObject(response.attestationObject);
   }
 
-  const transports = typeof (response as any).getTransports === 'function' ? (response as any).getTransports() : [];
+  const transports = typeof extResponse.getTransports === 'function' ? extResponse.getTransports() : [];
 
   return {
     kind: 'passkey',

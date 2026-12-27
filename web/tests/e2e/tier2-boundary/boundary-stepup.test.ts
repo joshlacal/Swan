@@ -325,9 +325,9 @@ describe('Tier 2 Boundary: Step-Up Re-Authentication, Interceptor & Single-Use R
   // --- Concurrent Interceptions & Sensitive Action Boundaries ---
 
   it('T2-STEP-19: handles multiple concurrent 403 step-up requests smoothly without crash', async () => {
-    let callCount = 0;
+    let _callCount = 0;
     setStepUpHandler(async () => {
-      callCount++;
+      _callCount++;
       backend.elevateSession(session.sessionToken);
       return true;
     });

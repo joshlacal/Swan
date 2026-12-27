@@ -7,7 +7,7 @@
  * - Helper utilities for session establishment, step-up elevation, and Base64URL encoding.
  */
 
-import { MockSwanBackend, type MockAccount, type MockSession } from './mock-backend';
+import { MockSwanBackend, type MockSession } from './mock-backend';
 import { setCSRF, setStepUpHandler } from '../../../src/lib/api';
 import { portal } from '../../../src/lib/stores/portal';
 import { modals } from '../../../src/lib/stores/modals';
