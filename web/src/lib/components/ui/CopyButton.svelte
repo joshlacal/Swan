@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
 
   interface Props {
     text: string;
@@ -26,6 +26,9 @@
   }: Props = $props();
 
   let copied = $state(false);
+  let attempt = 0;
+  let failed = $state(false);
+  let errorMessage = $state<HTMLSpanElement>();
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const sizeClass = $derived(
@@ -39,35 +42,56 @@
     return 'btn-ghost';
   });
 
-  async function performCopy() {
+  function copySelection(value: string) {
+    const previous = document.activeElement;
+    const textarea = document.createElement('textarea');
+    textarea.value = value;
+    textarea.className = 'sr-only';
+    textarea.readOnly = true;
+    document.body.appendChild(textarea);
     try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.focus();
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-      }
-
-      copied = true;
-      if (onCopy) onCopy(text);
-
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        copied = false;
-      }, timeout);
-    } catch {
-      copied = false;
+      textarea.focus({ preventScroll: true });
+      textarea.select();
+      if (!document.execCommand('copy')) throw new Error('Copy unavailable');
+    } finally {
+      textarea.remove();
+      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
     }
   }
 
+  async function performCopy(event: MouseEvent) {
+    const button = event.currentTarget;
+    const request = ++attempt;
+    const value = text;
+    if (timer) clearTimeout(timer);
+    failed = false;
+    copied = false;
+
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+      } else {
+        copySelection(value);
+      }
+    } catch {
+      if (request === attempt && value === text) {
+        failed = true;
+        await tick();
+        if (document.activeElement === button) errorMessage?.scrollIntoView({ block: 'nearest' });
+      }
+      return;
+    }
+
+    if (request !== attempt || value !== text) return;
+    copied = true;
+    timer = setTimeout(() => {
+      copied = false;
+    }, timeout);
+    onCopy?.(value);
+  }
+
   onDestroy(() => {
+    attempt++;
     if (timer) clearTimeout(timer);
   });
 </script>
@@ -98,3 +122,16 @@
     </span>
   {/if}
 </button>
+
+{#if failed}
+  <span bind:this={errorMessage} class="copy-error basis-full text-sm font-medium" role="alert">
+    Couldn’t copy. Try again or copy manually.
+  </span>
+{/if}
+
+<style>
+  /* Let the message take its own line without covering the value or the retry button. */
+  :global(.flex):has(> .copy-error) {
+    flex-wrap: wrap;
+  }
+</style>
