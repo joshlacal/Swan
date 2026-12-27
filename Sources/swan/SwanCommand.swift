@@ -2784,6 +2784,34 @@ extension SwanCommand {
             )
         }
 
+        static func requireInboundMigrationPLCLaboratoryStaysOffPublicOrigins(
+            inboundMigrationPLCLaboratory: Bool,
+            publicURL: URL
+        ) throws {
+            guard inboundMigrationPLCLaboratory,
+                  Self.isPubliclyReachableHTTPSOrigin(publicURL)
+            else { return }
+            throw ValidationError(
+                "--inbound-migration-plc-laboratory is a laboratory option, "
+                    + "which is refused when --public-url names a publicly "
+                    + "reachable HTTPS origin"
+            )
+        }
+
+        static func requireManagementDeletionPLCLaboratoryStaysOffPublicOrigins(
+            managementDeletionPLCLaboratory: Bool,
+            publicURL: URL
+        ) throws {
+            guard managementDeletionPLCLaboratory,
+                  Self.isPubliclyReachableHTTPSOrigin(publicURL)
+            else { return }
+            throw ValidationError(
+                "--management-deletion-plc-laboratory is a laboratory option, "
+                    + "which is refused when --public-url names a publicly "
+                    + "reachable HTTPS origin"
+            )
+        }
+
         /// Legacy sessions and their signing key move together, in BOTH
         /// directions.
         ///
@@ -3965,10 +3993,10 @@ extension SwanCommand {
                     signupAccountKEKID: signupAccountKEKID,
                     didWebSigningKeyFile: didWebSigningKeyFile
                 )
-            // Both laboratory interlocks run here: after the public origin is
-            // known and before the control database, key stores, or any
-            // listener exist, so a refused configuration leaves no state
-            // behind.
+            // All five public-origin laboratory interlocks run here: after the
+            // public origin is known and before the control database, key
+            // stores, or any listener exist, so a refused configuration leaves
+            // no state behind.
             let notificationStartupMaterial = try ServeNotificationRuntime.preflight(
                 fromFile: notificationConfig
             )
@@ -3984,6 +4012,14 @@ extension SwanCommand {
             try Self.requireAdditionalTrustRootsStaysOffPublicOrigins(
                 notificationConfigurationSelectsAdditionalTrustRoots:
                 notificationStartupMaterial?.selectsAdditionalTrustRoots ?? false,
+                publicURL: baseURL
+            )
+            try Self.requireInboundMigrationPLCLaboratoryStaysOffPublicOrigins(
+                inboundMigrationPLCLaboratory: inboundMigrationPLCLaboratory,
+                publicURL: baseURL
+            )
+            try Self.requireManagementDeletionPLCLaboratoryStaysOffPublicOrigins(
+                managementDeletionPLCLaboratory: managementDeletionPLCLaboratory,
                 publicURL: baseURL
             )
             let dataURL = URL(fileURLWithPath: dataDirectory)

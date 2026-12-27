@@ -508,6 +508,45 @@ final class PLCAccountPreparationCLITests: XCTestCase {
         XCTAssertFalse(missingKey.error.contains(fixture.encodedKEK))
     }
 
+    func testServeRefusesManagementDeletionPLCLaboratoryOnPublicOrigin() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+
+        let unusedDataDir = fixture.root.appending(path: "unused-data")
+        let process = Process()
+        process.executableURL = try XCTUnwrap(executableURL())
+        process.arguments = [
+            "serve",
+            "--data-directory", unusedDataDir.path,
+            "--public-url", "https://swan.catbird.blue",
+            "--oauth-server-key-file", fixture.oauthServerKeyFile.path,
+            "--management-port", "40123",
+            "--enable-management-permanent-deletion",
+            "--management-deletion-plc-origin", "http://127.0.0.1:2582",
+            "--management-deletion-plc-laboratory",
+        ]
+        var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: "SWAN_OAUTH_SERVER_KEY")
+        environment.removeValue(forKey: "SWAN_OPERATOR_SECRET")
+        environment.removeValue(forKey: "SWAN_ACCOUNT_KEK")
+        process.environment = environment
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        process.waitUntilExit()
+
+        let errText = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertNotEqual(process.terminationStatus, 0)
+        XCTAssertTrue(errText.contains("--management-deletion-plc-laboratory"), errText)
+        XCTAssertTrue(errText.contains("--public-url"), errText)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: unusedDataDir.path),
+            "refused public-origin boot must exit before creating data directory"
+        )
+    }
+
     func testFirehoseForceSyncEnqueuesManualSyncForActiveAccountAndRefusesInactive() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
