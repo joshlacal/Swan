@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, type Snippet } from 'svelte';
+  import { onDestroy, tick, type Snippet } from 'svelte';
 
   interface Props {
     isOpen?: boolean;
@@ -54,7 +54,6 @@
   );
 
   let dialogElement = $state<HTMLElement | null>(null);
-  let previousActiveElement: HTMLElement | null = null;
 
   function handleClose() {
     if (!preventClose && onClose) {
@@ -98,36 +97,31 @@
   }
 
   $effect(() => {
-    if (isOpen) {
-      if (typeof document !== 'undefined') {
-        previousActiveElement = document.activeElement as HTMLElement | null;
-        const originalOverflow = document.body.style.overflow;
-        document.body.style.overflow = 'hidden';
+    if (!isOpen || typeof document === 'undefined') return;
+    const opener = document.activeElement;
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
 
-        const timer = setTimeout(() => {
-          if (dialogElement) {
-            const auto = dialogElement.querySelector<HTMLElement>('[autofocus]');
-            if (auto) {
-              auto.focus();
-            } else {
-              const first = dialogElement.querySelector<HTMLElement>(
-                'input:not([disabled]), button:not([disabled]):not(.modal-close), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])'
-              );
-              if (first) first.focus();
-              else dialogElement.focus();
-            }
-          }
-        }, 50);
+    let closed = false;
+    void tick().then(() => {
+      if (closed || !dialogElement) return;
+      // A dialog may place focus itself, e.g. on the selected verification
+      // field. Only provide a default while focus is still at the opener.
+      const active = document.activeElement;
+      if (dialogElement.contains(active) || (active !== opener && active !== document.body)) return;
 
-        return () => {
-          clearTimeout(timer);
-          document.body.style.overflow = originalOverflow;
-          if (previousActiveElement && typeof previousActiveElement.focus === 'function') {
-            previousActiveElement.focus();
-          }
-        };
-      }
-    }
+      const target = dialogElement.querySelector<HTMLElement>('[autofocus]') ??
+        dialogElement.querySelector<HTMLElement>(
+          'input:not([disabled]), button:not([disabled]):not(.modal-close), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])'
+        );
+      (target ?? dialogElement).focus();
+    });
+
+    return () => {
+      closed = true;
+      document.body.style.overflow = originalOverflow;
+      if (opener instanceof HTMLElement) opener.focus();
+    };
   });
 
   onDestroy(() => {
