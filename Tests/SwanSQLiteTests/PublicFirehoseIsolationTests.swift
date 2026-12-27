@@ -36,12 +36,18 @@ final class PublicFirehoseIsolationTests: XCTestCase {
       space: space,
       owner: authority,
       configuration: try SimpleSpaceConfiguration(readPolicy: .memberList, writePolicy: .memberList, appAccess: .open),
-      authorization: .accountOAuthForTesting(subject: authority, scopes: ["atproto"])
+      authorization: .accountOAuthForTesting(
+        subject: authority,
+        scopes: ["space:*?authority=*&skey=*&manage=create"]
+      )
     )
     _ = try await lifecycle.putMembers(
       space: space,
       members: [.init(did: writer, read: true, write: true)],
-      authorization: .accountOAuthForTesting(subject: authority, scopes: ["atproto"])
+      authorization: .accountOAuthForTesting(
+        subject: authority,
+        scopes: ["space:*?authority=*&skey=*&manage=update"]
+      )
     )
     let now = Date(timeIntervalSince1970: 1_785_844_800)
     let revision = try TID(tidString: "2222222222223")

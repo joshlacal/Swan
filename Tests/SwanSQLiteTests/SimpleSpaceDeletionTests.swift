@@ -258,7 +258,15 @@ private struct DeletionFixture {
     }
 
     var authorization: AuthorizationContext {
-        .accountOAuthForTesting(subject: owner, scopes: ["atproto"])
+        .accountOAuthForTesting(
+            subject: owner,
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
+        )
     }
 
     func open(_ did: String) async throws -> SQLiteAccountDatabase {

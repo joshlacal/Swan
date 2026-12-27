@@ -304,12 +304,11 @@ public actor SQLitePreMigratedAccountDirectory:
         guard !isClosed else {
             throw SwanError.unavailable("authenticated space directory is unavailable")
         }
-        // The live `simplespace.getSpace` contract: the authority's own OAuth
-        // session (read_self scope, with the ambient `atproto` bypass), or a
-        // space credential bound to exactly this space. The durable policy in
-        // `simpleSpace` re-evaluates the same predicate inside the read
-        // transaction; this early check keeps a foreign principal from
-        // observing account-lifecycle timing below.
+        // The live `space.getSpace` contract: the authority's own OAuth
+        // session with an explicit `space:` read or `read_self` scope. The
+        // durable policy in `simpleSpace` re-evaluates the same predicate
+        // inside the read transaction; this early check keeps a foreign
+        // principal from observing account-lifecycle timing below.
         try SpaceAuthorizationPolicy.requireSpaceDescriptionRead(
             space: space,
             authorization: authorization
@@ -667,9 +666,16 @@ public actor SQLitePreMigratedAccountDirectory:
               let database = try await migrationAccountDatabase(did: subjectDID) else {
             throw SwanError.unauthorized("account repository is unavailable")
         }
+        let scopeBase = "space:\(archive.space.spaceType)?authority=\(archive.space.authority)&skey=\(archive.space.skey)"
         let authorization = AuthorizationContext.accountOAuth(
             subject: subjectDID,
-            permissions: SwanScopePermissions(rawScopes: ["atproto"], subject: subjectDID)
+            permissions: SwanScopePermissions(
+                rawScopes: [
+                    "\(scopeBase)&manage=create",
+                    "\(scopeBase)&manage=update",
+                ],
+                subject: subjectDID
+            )
         )
         try await database.importSpaceMeta(archive, authorization: authorization)
         guard !isClosed else {

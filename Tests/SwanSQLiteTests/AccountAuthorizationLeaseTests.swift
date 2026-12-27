@@ -876,7 +876,10 @@ private extension AccountAuthorizationLeaseTests {
                 writePolicy: .memberList,
                 appAccess: .open
             ),
-            authorization: .accountOAuthForTesting(subject: did, scopes: ["atproto"]),
+            authorization: .accountOAuthForTesting(
+                subject: did,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            ),
             now: Date(timeIntervalSince1970: 1_750_000_000)
         )
         try await database.close()

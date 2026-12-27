@@ -145,8 +145,8 @@ final class SpaceListHTTPTests: XCTestCase, @unchecked Sendable {
             let ownerRepository = try DurableSpaceRepository(database: database, space: duplicate, author: Self.alice)
             let ownerRecord = try SpaceRecordURI(space: duplicate, author: Self.alice, collection: "app.example.records", rkey: "duplicate")
             _ = try await ownerRepository.apply(.put(uri: ownerRecord, value: Data([0xa0])), expectedRevision: 0, requestID: UUID(), wireRevision: try TID(tidString: "3k2l5u2q6za2z"), authorization: createAuthorization(for: duplicate))
-            _ = try await database.createSimpleSpace(space: deleted, owner: Self.alice, configuration: try .init(readPolicy: .public, writePolicy: .public, appAccess: .open), authorization: .accountOAuthForTesting(subject: Self.alice, scopes: ["atproto"]))
-            _ = try await database.deleteSimpleSpace(space: deleted, authorization: .accountOAuthForTesting(subject: Self.alice, scopes: ["atproto"]))
+            _ = try await database.createSimpleSpace(space: deleted, owner: Self.alice, configuration: try .init(readPolicy: .public, writePolicy: .public, appAccess: .open), authorization: .accountOAuthForTesting(subject: Self.alice, scopes: ["space:*?authority=*&skey=*&manage=create"]))
+            _ = try await database.deleteSimpleSpace(space: deleted, authorization: .accountOAuthForTesting(subject: Self.alice, scopes: ["space:*?authority=*&skey=*&manage=delete"]))
             _ = try await database.connection.query(
                 """
                 INSERT INTO permissioned_space_recipient_tombstones(
@@ -218,7 +218,7 @@ final class SpaceListHTTPTests: XCTestCase, @unchecked Sendable {
         do {
             _ = try await control.createAccount(try registration(did: Self.alice, handle: "alice.example.com"))
             let database = try await SQLiteAccountDatabase(dataDirectory: root, did: Self.alice)
-            _ = try await database.createSimpleSpace(space: owner, owner: Self.alice, configuration: try .init(readPolicy: .public, writePolicy: .public, appAccess: .open), authorization: .accountOAuthForTesting(subject: Self.alice, scopes: ["atproto"]))
+            _ = try await database.createSimpleSpace(space: owner, owner: Self.alice, configuration: try .init(readPolicy: .public, writePolicy: .public, appAccess: .open), authorization: .accountOAuthForTesting(subject: Self.alice, scopes: ["space:*?authority=*&skey=*&manage=create"]))
             if includeRemoteRepository {
                 let repository = try DurableSpaceRepository(database: database, space: remote, author: Self.alice)
                 let uri = try SpaceRecordURI(space: remote, author: Self.alice, collection: "app.example.records", rkey: "one")

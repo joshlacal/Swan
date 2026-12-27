@@ -412,11 +412,9 @@ public enum SpaceAuthorizationPolicy {
         )
     }
 
-    /// The `com.atproto.space.getSpace` description read: the authority
-    /// account itself (`assertSpaceOwner`) holding `read_self` for the space
-    /// (`assertSpaceScope`), with the same ambient `atproto` bypass as the
-    /// management verbs — gated on the owner check exactly like
-    /// ``requireManagement(space:authorization:operation:)``.
+    /// The `com.atproto.space.getSpace` and `com.atproto.memberspace.listMembers`
+    /// description read: requires the authority account's own OAuth session
+    /// holding an explicit `space:` read or `read_self` grant for this space.
     public static func requireSpaceDescriptionRead(
         space: SpaceURI,
         authorization: AuthorizationContext
@@ -429,7 +427,6 @@ public enum SpaceAuthorizationPolicy {
             guard subject == space.authority else {
                 throw SwanError.unauthorized("authority account OAuth is required")
             }
-            if permissions.hasBaseATProtocolScope { return }
             guard permissions.allowsSpace(.spaceDescriptionRead(space)) else {
                 throw SwanError.unauthorized(
                     "OAuth scope does not cover this space description read"
@@ -441,10 +438,9 @@ public enum SpaceAuthorizationPolicy {
     }
 
     /// Requires the exact pinned `manage` verb for a simple-space authority
-    /// operation.  The broad `atproto` grant is deliberately retained for an
-    /// account's own PDS, while a scoped grant must bind the type, authority,
-    /// skey, and one lifecycle verb.  `action=manage` is not an OAuth scope
-    /// form and is therefore not accepted here.
+    /// operation. The authority account's OAuth grant must explicitly cover
+    /// the space type, authority, skey, and lifecycle verb. `action=manage`
+    /// is not an OAuth scope form and is therefore not accepted here.
     public static func requireManagement(
         space: SpaceURI,
         authorization: AuthorizationContext,
@@ -454,13 +450,6 @@ public enum SpaceAuthorizationPolicy {
               subject == space.authority else {
             throw SwanError.unauthorized("authority account OAuth is required")
         }
-        // The ambient `atproto` bypass is preserved verbatim and stays gated on
-        // `subject == space.authority` above (§6.5.6). Worth stating: this
-        // bypass is *stricter* than upstream's transition scopes, which never
-        // reach a space at all (`scope-permissions-transition.ts:55-61`) —
-        // Swan's applies only to an account acting on its own authority, so it
-        // is not the same hazard.
-        if permissions.hasBaseATProtocolScope { return }
         guard permissions.allowsSpace(.manage(space, operation: operation)) else {
             throw SwanError.unauthorized("OAuth scope does not cover this space management operation")
         }

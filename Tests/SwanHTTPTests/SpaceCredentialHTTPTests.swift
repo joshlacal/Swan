@@ -89,7 +89,10 @@ final class SpaceCredentialHTTPTests: XCTestCase, @unchecked Sendable {
                     XCTAssertEqual(try self.errorCode(response.body), "InvalidDelegationToken")
                 }
                 try await fixture.directory.deleteSimpleSpace(fixture.publicSpace,
-                    authorization: .accountOAuthForTesting(subject: Self.authority, scopes: ["atproto"]))
+                    authorization: .accountOAuthForTesting(
+                        subject: Self.authority,
+                        scopes: ["space:*?authority=*&skey=*&manage=delete"]
+                    ))
                 try await client.execute(uri: Self.credentialPath, method: .post, headers: headers,
                                          body: body(fixture.publicSpace)) { response in
                     XCTAssertEqual(response.status, .badRequest)
@@ -191,7 +194,7 @@ final class SpaceCredentialHTTPTests: XCTestCase, @unchecked Sendable {
                     from: fixture.memberSpace,
                     authorization: .accountOAuthForTesting(
                         subject: Self.authority,
-                        scopes: ["atproto"]
+                        scopes: ["space:*?authority=*&skey=*&manage=update"]
                     )
                 )
                 try await client.execute(
@@ -567,7 +570,10 @@ final class SpaceCredentialHTTPTests: XCTestCase, @unchecked Sendable {
 
                 try await fixture.directory.deleteSimpleSpace(
                     fixture.publicSpace,
-                    authorization: .accountOAuthForTesting(subject: Self.authority, scopes: ["atproto"])
+                    authorization: .accountOAuthForTesting(
+                        subject: Self.authority,
+                        scopes: ["space:*?authority=*&skey=*&manage=delete"]
+                    )
                 )
 
                 for (space, expectedStatus, expectedError) in [
@@ -2475,7 +2481,12 @@ private struct Fixture: Sendable {
             let authority = DurableSimpleSpaceAuthority(lifecycleDatabase: authorityDatabase)
             let controlAuthorization: AuthorizationContext = .accountOAuthForTesting(
                 subject: SpaceCredentialHTTPTests.authority,
-                scopes: ["atproto"]
+                scopes: [
+                    "space:*?authority=*&skey=*&action=read_self",
+                    "space:*?authority=*&skey=*&manage=create",
+                    "space:*?authority=*&skey=*&manage=update",
+                    "space:*?authority=*&skey=*&manage=delete",
+                ]
             )
             _ = try await authority.create(
                 space: publicSpace,

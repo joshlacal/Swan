@@ -248,7 +248,11 @@ final class ConversationSpaceAuthorityStoreTests: XCTestCase {
         let fixture = try ConversationAuthorityFixture()
         let database = try await fixture.open()
         do {
-            for authorization in [fixture.credential, AuthorizationContext.accountOAuthForTesting(subject: fixture.writer, scopes: ["atproto"])] {
+            for authorization in [
+                fixture.credential,
+                AuthorizationContext.accountOAuthForTesting(subject: fixture.writer, scopes: ["atproto"]),
+                AuthorizationContext.accountOAuthForTesting(subject: fixture.owner, scopes: ["atproto"]),
+            ] {
                 do {
                     _ = try await database.beginConversationSpaceDeletion(space: fixture.space, authorization: authorization, now: fixture.now)
                     XCTFail("only the exact authority's OAuth may start lifecycle deletion")
@@ -279,7 +283,17 @@ private struct ConversationAuthorityFixture {
     init() throws {
         space = try SpaceURI(authority: owner, spaceType: "blue.catbird.partridge.conversation", skey: UUID().uuidString.lowercased())
     }
-    var ownerAuthorization: AuthorizationContext { .accountOAuthForTesting(subject: owner, scopes: ["atproto"]) }
+    var ownerAuthorization: AuthorizationContext {
+        .accountOAuthForTesting(
+            subject: owner,
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
+        )
+    }
     var credential: AuthorizationContext { credential(for: space) }
     func credential(for space: SpaceURI) -> AuthorizationContext {
         .spaceCredential(.init(subject: writer, space: space, permissions: [.read], expiresAt: now.addingTimeInterval(3600)))
