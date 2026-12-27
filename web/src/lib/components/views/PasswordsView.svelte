@@ -4,6 +4,15 @@
   import { toasts } from '$lib/stores/toasts';
   import { api } from '$lib/api';
 
+  const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
+  function displayDate(value: string) {
+    // Preserve date-only values without inventing a time or shifting the day.
+    if (!value.includes('T')) return value;
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? value : localTime.format(date);
+  }
+
   let revokingName = $state<string | null>(null);
 
   async function handleRevokePassword(name: string) {
@@ -47,9 +56,22 @@
           <li class="flex flex-wrap items-center justify-between gap-3 py-4">
             <div class="min-w-0">
               <h3 class="font-medium">{password.name}</h3>
-              <p class="mt-1 text-sm text-base-content/75">
-                Created {password.createdAt || 'date unavailable'} · Last used {password.lastUsedAt || 'never'}
-              </p>
+              <div class="mt-1 space-y-1 text-sm text-base-content/80">
+                <p>
+                  {#if password.createdAt}
+                    Created <time datetime={password.createdAt}>{displayDate(password.createdAt)}</time>
+                  {:else}
+                    Creation date unavailable
+                  {/if}
+                </p>
+                <p>
+                  {#if password.lastUsedAt}
+                    Last used <time datetime={password.lastUsedAt}>{displayDate(password.lastUsedAt)}</time>
+                  {:else}
+                    Last use unavailable
+                  {/if}
+                </p>
+              </div>
               {#if password.scopes?.length}
                 <div class="flex flex-wrap gap-1 mt-2">
                   {#each password.scopes as scope}
