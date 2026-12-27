@@ -20,12 +20,17 @@ import type {
   WebAuthnAttestationPayload
 } from './types';
 
+import { get } from 'svelte/store';
+import { portal } from './stores/portal';
 import { stepup } from './stores/stepup';
 
 export * from './types';
 
 let csrfToken: string | undefined;
-let stepUpHandler: StepUpHandler | null = (context) => stepup.requestStepUp(context);
+// The portal only mounts its verification dialog while an account is present.
+// A failed initial load or a late response after sign-out must still settle.
+let stepUpHandler: StepUpHandler | null = (context) =>
+  get(portal).snapshot ? stepup.requestStepUp(context) : Promise.resolve(false);
 
 export function setCSRF(value: string | undefined): void {
   csrfToken = value;
@@ -92,6 +97,15 @@ export async function accountFetch<T>(
 
   if (!response.ok) {
     const error = await readError(response);
+
+    // Login uses a pre-auth token, never an account verification prompt. Let
+    // the next explicit submit bootstrap a fresh token without replaying credentials.
+    if (endpoint === '/account/api/login') {
+      if (response.status === 403 && headers.get('X-Swan-CSRF') === csrfToken) {
+        setCSRF(undefined);
+      }
+      throw error;
+    }
 
     // Step-up interception on HTTP 403 / step_up_required / request_not_allowed
     const isStepUpFailure =
@@ -175,6 +189,22 @@ function defaultErrorMessage(code: string, status: number): string {
 // ============================================================================
 // Typed API Client Operations
 // ============================================================================
+
+// Public XRPC returns binary CAR data, outside the portal's JSON API.
+export async function fetchPublicRepository(did: string, signal: AbortSignal): Promise<Blob> {
+  const response = await fetch(`/xrpc/com.atproto.sync.getRepo?did=${encodeURIComponent(did)}`, {
+    credentials: 'omit',
+    redirect: 'error',
+    signal
+  });
+  const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (response.status !== 200 || type !== 'application/vnd.ipld.car') {
+    throw new Error('Repository unavailable');
+  }
+  const file = await response.blob();
+  if (!file.size) throw new Error('Empty repository archive');
+  return file;
+}
 
 export const api = {
   // Snapshot & Policy

@@ -52,9 +52,7 @@
             <div class="font-mono text-sm break-all mt-0.5">@{handle || '—'}</div>
           </div>
           {#if handle}
-            <div class="shrink-0">
-              <CopyButton text={handle} label="Copy handle" title="Copy handle" />
-            </div>
+            <CopyButton text={handle} label="Copy handle" title="Copy handle" class="shrink-0" />
           {/if}
         </div>
 
@@ -64,9 +62,7 @@
             <div class="font-mono text-sm break-all mt-0.5">{did || '—'}</div>
           </div>
           {#if did}
-            <div class="shrink-0">
-              <CopyButton text={did} label="Copy DID" title="Copy DID" />
-            </div>
+            <CopyButton text={did} label="Copy DID" title="Copy DID" class="shrink-0" />
           {/if}
         </div>
 

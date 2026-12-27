@@ -86,6 +86,40 @@ test.describe('account settings using fixture snapshots', () => {
     }
   });
 
+  for (const [section, opener, action] of [
+    ['recovery', 'Replace recovery codes', 'Rotate recovery codes'],
+    ['passwords', 'Create password', 'Create password']
+  ]) {
+    test(`${section} dialog keeps Cancel and the primary action reachable with enlarged text`, async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.route('**/account/api/portal', (route) => route.fulfill({ json: snapshot }));
+      await page.goto('/account#' + section);
+      const trigger = page.getByRole('main').getByRole('button', { name: opener });
+      for (const size of ['100%', '200%']) {
+        await page.evaluate((value) => { document.documentElement.style.fontSize = value; }, size);
+        await trigger.press('Enter');
+        const dialog = page.getByRole('dialog');
+        const cancel = dialog.getByRole('button', { name: 'Cancel' });
+        if (section === 'passwords') {
+          const field = dialog.getByRole('textbox', { name: 'App name or device' });
+          await expect(field).toBeFocused();
+          await field.fill('My reader');
+        } else {
+          await expect(cancel).toBeFocused();
+        }
+        for (const button of [dialog.getByRole('button', { name: action }), cancel]) {
+          await button.focus();
+          await expect(button).toBeInViewport({ ratio: 1 });
+          expect(await button.evaluate((el) => el.scrollHeight <= el.clientHeight)).toBe(true);
+        }
+        expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await page.keyboard.press('Enter');
+        await expect(dialog).toHaveCount(0);
+        await expect(trigger).toBeFocused();
+      }
+    });
+  }
+
   test('shows the complete account and identifies it on the keyboard sign-out action', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 568 });
     const handle = 'reader.personal-account-with-a-very-long-name.example.test';
@@ -123,6 +157,70 @@ test.describe('account settings using fixture snapshots', () => {
   });
 
   const phone = { id: 'phone', label: 'Phone', kind: 'oauth', lastSeen: 'yesterday', current: false };
+
+  test('keyboard revocation identifies the individual grant even for the same client and date', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    const name = 'https://reader.example.test/oauth/client-metadata.json';
+    const first = { ...snapshot.apps[0], name, id: '12345678-1234-1234-1234-123456789012' };
+    const second = { ...first, id: '23456789-1234-1234-1234-123456789012' };
+    let apps = [first, second];
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: { ...snapshot, apps } }));
+    await page.route('**/account/api/connected-apps/*', (route) => {
+      if (route.request().method() !== 'DELETE' || !route.request().url().endsWith('/' + first.id)) {
+        return route.abort();
+      }
+      apps = [second];
+      return route.fulfill({ json: {} });
+    });
+    await page.goto('/account#apps');
+    const actions = page.getByRole('button', { name: 'Revoke access for ' + name });
+    await expect(actions).toHaveCount(2);
+    await expect(actions.first()).toHaveAccessibleName(new RegExp(first.id));
+    await expect(actions.last()).toHaveAccessibleName(new RegExp(second.id));
+    await actions.first().press('Enter');
+    await expect(actions).toHaveCount(1);
+    const result = page.getByRole('main').getByRole('status');
+    await expect(result).toBeFocused();
+    await expect(result).toContainText('Grant revoked.');
+    await expect(result).toContainText(first.id);
+    await expect(result).toContainText(name);
+    await expect(result).toBeInViewport();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await tabToButton(page);
+    await expect(actions).toBeFocused();
+  });
+
+  test('revoke failure allows keyboard retry and refresh failure preserves the successful outcome', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 800 });
+    let revoked = false;
+    await page.route('**/account/api/portal', (route) => revoked
+      ? route.fulfill({ status: 500, json: { message: 'Unavailable' } })
+      : route.fulfill({ json: snapshot }));
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    let attempts = 0;
+    await page.route('**/account/api/connected-apps/example', async (route) => {
+      if (++attempts === 1) return route.fulfill({ status: 500, json: { message: 'Please retry.' } });
+      await pending;
+      revoked = true;
+      return route.fulfill({ json: {} });
+    });
+    await page.goto('/account#apps');
+    const revoke = page.getByRole('button', { name: /Revoke access for Example client/ });
+    const result = page.getByRole('main').getByRole('status');
+    await revoke.press('Enter');
+    await expect(result).toContainText('Please retry.');
+    await expect(revoke).toBeFocused();
+    await revoke.press('Enter');
+    await expect(revoke).toBeDisabled();
+    const picker = page.getByRole('combobox', { name: 'Account section' });
+    await picker.focus();
+    release();
+    await expect(result).toContainText('Grant revoked.');
+    await expect(result).toContainText('Refresh to see the current list.');
+    await expect(page.getByRole('button', { name: 'Revoked grant example' })).toBeDisabled();
+    await expect(picker).toBeFocused();
+  });
 
   test('keyboard sign-out keeps long device names clear of the next action', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 740 });
@@ -229,6 +327,105 @@ test.describe('account settings using fixture snapshots', () => {
     await expect(page.getByText(account.handle, { exact: false })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0);
     await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+
+  for (const action of ['Add app password', 'Export data']) {
+    test(`expired refresh dismisses ${action} and returns keyboard focus to sign-in`, async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.route('**/account/api/portal', route => route.fulfill({ json: snapshot }));
+      await page.route('**/account/api/export', route => route.fulfill({ json: { export: { status: 'none' } } }));
+      await page.route('**/account/api/login', route => route.fulfill({ json: { csrf: 'fixture', snapshot } }));
+      await page.goto('/account');
+      const opener = page.getByRole('button', { name: action, exact: true });
+      await expect(opener).toBeVisible();
+
+      // The account remains interactive while the refresh is in flight.
+      let expire!: () => void;
+      const pending = new Promise<void>(resolve => { expire = resolve; });
+      await page.route('**/account/api/portal', async route => {
+        await pending;
+        await route.fulfill({ status: 401, json: { code: 'authentication_required' } });
+      }, { times: 1 });
+      const refresh = page.waitForRequest('**/account/api/portal');
+      await page.getByRole('button', { name: 'Refresh data' }).click();
+      await refresh;
+      await opener.click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toBeVisible();
+      if (action === 'Add app password') {
+        await page.route('**/account/api/app-passwords', route =>
+          route.fulfill({ status: 403, json: { code: 'step_up_required' } }));
+        const name = dialog.getByRole('textbox');
+        await name.fill('Reader on phone');
+        await name.press('Enter');
+        await expect(page.getByRole('dialog', { name: 'Confirm identity' })).toBeVisible();
+      }
+      expire();
+
+      const handle = page.getByLabel('Handle or DID');
+      await expect(handle).toBeVisible();
+      await expect(dialog).toHaveCount(0);
+      await expect(page.locator('body')).not.toHaveCSS('overflow', 'hidden');
+      await expect(handle).toBeFocused();
+      await handle.fill(account.handle);
+      await page.keyboard.press('Tab');
+      await expect(page.getByLabel('Password', { exact: true })).toBeFocused();
+      await page.keyboard.type('fixture');
+      await page.keyboard.press('Enter');
+      await expect(opener).toBeVisible();
+      await expect(dialog).toHaveCount(0);
+      if (action === 'Add app password') {
+        await opener.click();
+        await expect(dialog.getByRole('textbox')).toHaveValue('');
+      }
+    });
+  }
+
+  test('a rejected sign-in returns to the form and only retries on explicit submit', async ({ page }) => {
+    let bootstraps = 0;
+    const tokens: (string | undefined)[] = [];
+    await page.route('**/account/api/bootstrap', route =>
+      route.fulfill({ json: { csrf: `fixture-${++bootstraps}` } }));
+    await page.route('**/account/api/portal', route =>
+      route.fulfill({ status: 401, json: { code: 'authentication_required' } }));
+    await page.route('**/account/api/login', route => {
+      tokens.push(route.request().headers()['x-swan-csrf']);
+      return tokens.length === 1
+        ? route.fulfill({ status: 403, json: { code: 'request_not_allowed' } })
+        : route.fulfill({ json: { csrf: 'fixture-session', snapshot } });
+    });
+
+    await page.goto('/account');
+    const handle = page.getByLabel('Handle or DID');
+    const password = page.getByLabel('Password', { exact: true });
+    await handle.fill(account.handle);
+    await password.fill('fixture');
+    await password.press('Enter');
+
+    await expect(page.getByRole('alert')).toHaveText('Sign-in was not accepted.');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(handle).toBeEnabled();
+    await expect(password).toBeEnabled();
+    const submit = page.getByRole('button', { name: 'Sign in', exact: true });
+    await expect(submit).toBeEnabled();
+    expect(tokens).toEqual(['fixture-1']);
+    expect(bootstraps).toBe(1);
+
+    await submit.press('Enter');
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    expect(tokens).toEqual(['fixture-1', 'fixture-2']);
+  });
+
+  test('a forbidden initial account load offers retry without a verification dialog', async ({ page }) => {
+    await page.route('**/account/api/portal', route => route.fulfill({ json: snapshot }));
+    await page.route('**/account/api/portal', route =>
+      route.fulfill({ status: 403, json: { code: 'request_not_allowed' } }), { times: 1 });
+    await page.goto('/account');
+    await expect(page.getByRole('alert')).toContainText('Couldn’t load your account');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Retry' }).press('Enter');
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
   });
 
   test('sign-in fields are named and do not capitalize handles on phones', async ({ page }) => {
