@@ -283,6 +283,53 @@ test.describe('account settings using fixture snapshots', () => {
     });
   }
 
+  test('a rejected sign-in returns to the form and only retries on explicit submit', async ({ page }) => {
+    let bootstraps = 0;
+    const tokens: (string | undefined)[] = [];
+    await page.route('**/account/api/bootstrap', route =>
+      route.fulfill({ json: { csrf: `fixture-${++bootstraps}` } }));
+    await page.route('**/account/api/portal', route =>
+      route.fulfill({ status: 401, json: { code: 'authentication_required' } }));
+    await page.route('**/account/api/login', route => {
+      tokens.push(route.request().headers()['x-swan-csrf']);
+      return tokens.length === 1
+        ? route.fulfill({ status: 403, json: { code: 'request_not_allowed' } })
+        : route.fulfill({ json: { csrf: 'fixture-session', snapshot } });
+    });
+
+    await page.goto('/account');
+    const handle = page.getByLabel('Handle or DID');
+    const password = page.getByLabel('Password', { exact: true });
+    await handle.fill(account.handle);
+    await password.fill('fixture');
+    await password.press('Enter');
+
+    await expect(page.getByRole('alert')).toHaveText('Sign-in was not accepted.');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(handle).toBeEnabled();
+    await expect(password).toBeEnabled();
+    const submit = page.getByRole('button', { name: 'Sign in', exact: true });
+    await expect(submit).toBeEnabled();
+    expect(tokens).toEqual(['fixture-1']);
+    expect(bootstraps).toBe(1);
+
+    await submit.press('Enter');
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    expect(tokens).toEqual(['fixture-1', 'fixture-2']);
+  });
+
+  test('a forbidden initial account load offers retry without a verification dialog', async ({ page }) => {
+    await page.route('**/account/api/portal', route => route.fulfill({ json: snapshot }));
+    await page.route('**/account/api/portal', route =>
+      route.fulfill({ status: 403, json: { code: 'request_not_allowed' } }), { times: 1 });
+    await page.goto('/account');
+    await expect(page.getByRole('alert')).toContainText('Couldn’t load your account');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Retry' }).press('Enter');
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+  });
+
   test('sign-in fields are named and do not capitalize handles on phones', async ({ page }) => {
     await page.route('**/account/api/portal', (route) => route.fulfill({
       status: 401, json: { code: 'authentication_required' }
