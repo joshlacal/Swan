@@ -429,13 +429,17 @@ do
   }
 done
 
-# Rebuild the project-scoped Swan image from this checkout unless the caller
-# explicitly chose an already-built current image.
+# Rebuild the project-scoped Swan and interop-runtime images from this
+# checkout unless the caller explicitly chose already-built current images.
 if [[ "${SWAN_DYNAMIC_DELEGATION_NO_BUILD:-0}" != "1" ]]; then
-  compose build swan
+  compose build swan swan-bootstrap
 fi
 swan_image="$(docker image inspect --format '{{.Id}}' "${project_name}-swan:latest")" || {
   echo "the project-scoped Swan image is unavailable" >&2
+  exit 1
+}
+interop_runtime_image="$(docker image inspect --format '{{.Id}}' "${project_name}-swan-bootstrap:latest")" || {
+  echo "the project-scoped Swan interop-runtime image is unavailable" >&2
   exit 1
 }
 
@@ -597,7 +601,7 @@ docker run --rm \
   --env SWAN_DYNAMIC_DELEGATION_SCOPE_CLIENT_ID="$space_scope_client_id" \
   --env SWAN_LAB_PERMISSIONED_COMMIT_KEY="$reference_commit_key" \
   --entrypoint /bin/sh \
-  "$swan_image" \
+  "$interop_runtime_image" \
   -ec '
     private_value="$(od -An -N32 -tx1 /dev/urandom | tr -d " \n")"
     blob_value="swan-permissioned-blob-${private_value}"

@@ -35,7 +35,7 @@ COPY Swan /workspace/Swan
 WORKDIR /workspace/Swan
 RUN swift build -c release --product swan
 
-FROM swift:6.1-jammy@sha256:12be34a341945adb64914405ed7b568fcb2d35edbd63a3755007e47dce59456e AS runtime
+FROM swift:6.1-jammy-slim@sha256:9550779cb221a096c1a8a865739c41c0e10c4bba9ab14c4ec0b1cf2da6efdbb2 AS runtime
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl libsodium23 libsecret-1-0 \
     && sed -i \
@@ -48,20 +48,11 @@ RUN apt-get update \
 COPY --from=build /workspace/Swan/.build/release/swan /usr/local/bin/swan
 COPY --from=account-web-build /workspace/Swan/web/build /usr/local/share/swan/account
 COPY Swan/Profiles /usr/local/share/swan/Profiles
-COPY Swan/interop/bootstrap-local-space.sh /usr/local/bin/swan-interop-bootstrap
-COPY Swan/interop/prepare-interop-secrets.sh /usr/local/bin/swan-interop-prepare-secrets
-COPY Swan/interop/prepare-caddy-trust.sh /usr/local/bin/swan-interop-caddy-trust
-COPY Swan/Scripts/validate-live-interop-artifact.py /usr/local/bin/swan-validate-live-interop-artifact
-COPY Swan/Scripts/project-corruption-recovery-witness.py /usr/local/bin/swan-project-corruption-recovery-witness
-RUN chmod +x \
-    /usr/local/bin/swan-interop-bootstrap \
-    /usr/local/bin/swan-interop-prepare-secrets \
-    /usr/local/bin/swan-interop-caddy-trust \
-    /usr/local/bin/swan-validate-live-interop-artifact \
-    /usr/local/bin/swan-project-corruption-recovery-witness
 USER swan
 WORKDIR /var/lib/swan
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl --fail --silent --show-error --max-time 2 http://127.0.0.1:3000/health >/dev/null
 ENTRYPOINT ["swan"]
 
 # Laboratory-only stage. `interop/notification-config.json` is disposable lab
@@ -78,8 +69,29 @@ USER root
 COPY Swan/interop/notification-config.json /usr/local/share/swan/interop/notification-config.json
 USER swan
 
+# Laboratory-only runtime stage. Adds Python and the five interop/acceptance
+# helper scripts needed by lab init services and acceptance runners so they are
+# excluded from the default production `runtime` image.
+FROM runtime AS interop-runtime
+USER root
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY Swan/interop/bootstrap-local-space.sh /usr/local/bin/swan-interop-bootstrap
+COPY Swan/interop/prepare-interop-secrets.sh /usr/local/bin/swan-interop-prepare-secrets
+COPY Swan/interop/prepare-caddy-trust.sh /usr/local/bin/swan-interop-caddy-trust
+COPY Swan/Scripts/validate-live-interop-artifact.py /usr/local/bin/swan-validate-live-interop-artifact
+COPY Swan/Scripts/project-corruption-recovery-witness.py /usr/local/bin/swan-project-corruption-recovery-witness
+RUN chmod +x \
+    /usr/local/bin/swan-interop-bootstrap \
+    /usr/local/bin/swan-interop-prepare-secrets \
+    /usr/local/bin/swan-interop-caddy-trust \
+    /usr/local/bin/swan-validate-live-interop-artifact \
+    /usr/local/bin/swan-project-corruption-recovery-witness
+USER swan
+
 # The default (last) stage is the clean runtime. `docker build` with no
-# `--target` must never produce an image that carries laboratory configuration,
-# so this trailing stage is what keeps the lab stage above unreachable by
+# `--target` must never produce an image that carries laboratory configuration
+# or scripts, so this trailing stage keeps the lab stages above unreachable by
 # accident.
 FROM runtime
