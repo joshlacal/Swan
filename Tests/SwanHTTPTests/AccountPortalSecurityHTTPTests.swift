@@ -140,9 +140,9 @@ final class AccountPortalSecurityHTTPTests: XCTestCase, @unchecked Sendable {
             HTTPField.Name("X-Swan-CSRF")!: issued.csrfValue,
             HTTPField.Name("X-Swan-Step-Up")!: "receipt-once"
         ]
-        mutableHeaders[.cookie] = "__Secure-swan_management=\(issued.sessionValue); swan_csrf=\(issued.csrfValue)"
+        mutableHeaders[.cookie] = "__Host-swan_management=\(issued.sessionValue); __Host-swan_csrf=\(issued.csrfValue)"
         let headers = mutableHeaders
-        XCTAssertEqual(headers[.cookie], "__Secure-swan_management=\(issued.sessionValue); swan_csrf=\(issued.csrfValue)")
+        XCTAssertEqual(headers[.cookie], "__Host-swan_management=\(issued.sessionValue); __Host-swan_csrf=\(issued.csrfValue)")
         _ = try await sessions.authenticate(sessionValue: issued.sessionValue, now: now)
 
         try await application.test(.router) { client in
@@ -471,14 +471,14 @@ final class AccountPortalSecurityHTTPTests: XCTestCase, @unchecked Sendable {
             try await client.execute(
                 uri: "/account/api/portal",
                 method: .get,
-                headers: [HTTPField.Name("Cookie")!: "__Secure-swan_management=not-a-valid-session"]
+                headers: [HTTPField.Name("Cookie")!: "__Host-swan_management=not-a-valid-session"]
             ) { response in
                 XCTAssertEqual(response.status, .unauthorized)
             }
             try await client.execute(
                 uri: "/xrpc/test",
                 method: .get,
-                headers: [HTTPField.Name("Cookie")!: "__Secure-swan_management=not-a-valid-session"]
+                headers: [HTTPField.Name("Cookie")!: "__Host-swan_management=not-a-valid-session"]
             ) { response in
                 XCTAssertEqual(response.status, .ok)
             }

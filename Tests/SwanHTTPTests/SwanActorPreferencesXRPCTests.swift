@@ -688,7 +688,7 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
                 }
 
                 // Duplicate `atproto-proxy` headers are 400 before authorization.
-                var duplicateProxy: HTTPFields = []
+                var duplicateProxy: HTTPFields = [:]
                 duplicateProxy.append(
                     HTTPField(name: HTTPField.Name("atproto-proxy")!, value: Self.appViewAud)
                 )

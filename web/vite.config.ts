@@ -23,6 +23,7 @@ export default defineConfig({
           'font-src': ['self'],
           'object-src': ['none'],
           'base-uri': ['none'],
+          'form-action': ['self'],
           'frame-ancestors': ['none']
         }
       },

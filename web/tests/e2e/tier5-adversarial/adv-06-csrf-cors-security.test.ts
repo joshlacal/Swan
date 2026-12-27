@@ -137,7 +137,7 @@ describe('Tier 5 Adversarial: CSRF, CORS, Origin Spoofing & Verb Routing Securit
       headers: {
         'Content-Type': 'application/json',
         'X-Swan-CSRF': preCsrf,
-        Cookie: `swan_csrf_pre=${preCsrf}`
+        Cookie: `__Host-swan_csrf_pre=${preCsrf}`
       },
       body: JSON.stringify({ handle: 'alice.swan.place', password: 'correct-horse-battery-staple' })
     });
@@ -219,7 +219,7 @@ describe('Tier 5 Adversarial: CSRF, CORS, Origin Spoofing & Verb Routing Securit
   it('T5-SEC-10: rejects asymmetric CSRF attacks where header is valid but cookie is missing or mismatched', async () => {
     // Case 1: Valid header, missing cookie
     backend.clearCookies();
-    backend.setCookie('__Secure-swan_management', session.sessionToken);
+    backend.setCookie('__Host-swan_management', session.sessionToken);
 
     try {
       await accountFetch('sessions/revoke-others', {
@@ -235,7 +235,7 @@ describe('Tier 5 Adversarial: CSRF, CORS, Origin Spoofing & Verb Routing Securit
     }
 
     // Case 2: Cookie present with mismatched value
-    backend.setCookie('swan_csrf', 'different_cookie_token');
+    backend.setCookie('__Host-swan_csrf', 'different_cookie_token');
     try {
       await accountFetch('sessions/revoke-others', {
         method: 'POST',

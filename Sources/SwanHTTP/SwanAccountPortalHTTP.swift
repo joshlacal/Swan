@@ -556,7 +556,7 @@ private func staticCSP(for data: Data, contentType: String) -> String {
         let digest = Data(SHA256.hash(data: Data(script.utf8))).base64EncodedString()
         scriptSource += " 'sha256-\(digest)'"
     }
-    return "default-src 'none'; script-src \(scriptSource); style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    return "default-src 'none'; script-src \(scriptSource); style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 }
 
 private func staticContentType(for path: String) -> String {
@@ -682,9 +682,9 @@ private func portalErrorResponse(_ error: Error) -> Response {
     }
 }
 
-private func managementCookie(_ value: String) -> String { "\(SwanManagementSessionRuntime.sessionCookieName)=\(value); Path=/account; Secure; HttpOnly; SameSite=Strict" }
-private func csrfCookie(_ value: String) -> String { "\(SwanManagementSessionRuntime.csrfCookieName)=\(value); Path=/account; Secure; SameSite=Strict" }
-private func preAuthCookie(_ value: String) -> String { "\(SwanManagementSessionRuntime.preAuthCookieName)=\(value); Path=/account; Secure; SameSite=Strict" }
-private func expiredPreAuthCookie() -> String { "\(SwanManagementSessionRuntime.preAuthCookieName)=; Path=/account; Secure; SameSite=Strict; Max-Age=0" }
-private func expiredManagementCookie() -> String { "\(SwanManagementSessionRuntime.sessionCookieName)=; Path=/account; Secure; HttpOnly; SameSite=Strict; Max-Age=0" }
-private func expiredCSRFToken() -> String { "\(SwanManagementSessionRuntime.csrfCookieName)=; Path=/account; Secure; SameSite=Strict; Max-Age=0" }
+private func managementCookie(_ value: String) -> String { "\(SwanManagementSessionRuntime.sessionCookieName)=\(value); Path=/; Secure; HttpOnly; SameSite=Strict" }
+private func csrfCookie(_ value: String) -> String { "\(SwanManagementSessionRuntime.csrfCookieName)=\(value); Path=/; Secure; HttpOnly; SameSite=Strict" }
+private func preAuthCookie(_ value: String) -> String { "\(SwanManagementSessionRuntime.preAuthCookieName)=\(value); Path=/; Secure; HttpOnly; SameSite=Strict" }
+private func expiredPreAuthCookie() -> String { "\(SwanManagementSessionRuntime.preAuthCookieName)=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0" }
+private func expiredManagementCookie() -> String { "\(SwanManagementSessionRuntime.sessionCookieName)=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0" }
+private func expiredCSRFToken() -> String { "\(SwanManagementSessionRuntime.csrfCookieName)=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0" }
