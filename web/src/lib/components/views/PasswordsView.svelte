@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+  import { get } from 'svelte/store';
+  import type { ApiError, PortalSnapshot } from '$lib/types';
   import { portal, activePasswords } from '$lib/stores/portal';
   import { modals } from '$lib/stores/modals';
   import { toasts } from '$lib/stores/toasts';
@@ -14,19 +17,75 @@
   }
 
   let revokingName = $state<string | null>(null);
+  let refreshing = $state(false);
+  let feedback = $state<HTMLDivElement>();
+  let message = $state('');
+  let failedRefresh = $state.raw<PortalSnapshot>();
 
-  async function handleRevokePassword(name: string) {
+  async function restoreFocus(button: HTMLButtonElement) {
+    await tick();
+    const active = document.activeElement;
+    if (!feedback?.isConnected || (active !== document.body && active !== button)) return;
+    // Never advance keyboard focus to the next destructive action.
+    if (button.isConnected && !button.disabled) button.focus();
+    else feedback.focus();
+  }
+
+  async function refreshList(retry?: HTMLButtonElement) {
+    const before = get(portal).snapshot;
+    if (!before || refreshing) return;
+    const hadFocus = retry && document.activeElement === retry;
+    refreshing = true;
+    try {
+      const snapshot = await api.fetchSnapshot();
+      if (get(portal).snapshot === before) {
+        portal.setSnapshot(snapshot);
+        failedRefresh = undefined;
+      }
+    } catch {
+      if (get(portal).snapshot === before) {
+        failedRefresh = before;
+        if (!feedback?.isConnected) toasts.info('Could not refresh app passwords.');
+      }
+    } finally {
+      refreshing = false;
+      if (hadFocus) await restoreFocus(retry);
+    }
+  }
+
+  async function handleRevokePassword(name: string, button: HTMLButtonElement) {
+    const initial = get(portal).snapshot;
+    if (!initial || revokingName !== null || refreshing) return;
+    const hadFocus = document.activeElement === button;
     revokingName = name;
+    message = '';
+    failedRefresh = undefined;
     try {
       await api.revokeAppPassword(name);
-      toasts.success(`App password "${name}" revoked.`);
-      const snapshot = await api.fetchSnapshot();
-      portal.setSnapshot(snapshot);
-    } catch (err: any) {
-      toasts.error(err.message || 'Failed to revoke app password.');
-    } finally {
+    } catch (err) {
       revokingName = null;
+      if (get(portal).snapshot?.account.did !== initial.account.did) return;
+      message = (err as ApiError)?.message || 'Failed to revoke app password.';
+      if (!feedback?.isConnected) toasts.error(message);
+      if (hadFocus) await restoreFocus(button);
+      return;
     }
+
+    revokingName = null;
+    if (get(portal).snapshot?.account.did !== initial.account.did) return;
+    message = `App password “${name}” revoked.`;
+    if (!feedback?.isConnected) toasts.success(message);
+
+    // Keep the confirmed removal even if the read fails. A newer snapshot
+    // may already contain a different password with the same name.
+    if (get(portal).snapshot === initial) {
+      portal.patchSnapshot(current => ({
+        ...current,
+        passwords: current.passwords.filter(password => password.name !== name)
+      }));
+    }
+    if (hadFocus) await restoreFocus(button);
+    await refreshList();
   }
 </script>
 
@@ -50,6 +109,29 @@
       <p class="text-sm text-base-content/70">
         Passwords for clients and bots that do not support OAuth. Each password can be scoped and revoked independently.
       </p>
+
+      <div
+        bind:this={feedback}
+        role="status"
+        aria-label="App password update"
+        aria-atomic="true"
+        tabindex="-1"
+        class={message ? 'min-w-0 rounded-lg bg-base-200 px-3 py-3 text-sm' : 'sr-only'}
+      >
+        {message}
+        {#if failedRefresh && $portal.snapshot === failedRefresh}
+          Could not refresh the list.
+        {/if}
+      </div>
+
+      {#if failedRefresh && $portal.snapshot === failedRefresh}
+        <button
+          type="button"
+          class="btn btn-outline btn-sm self-start"
+          disabled={refreshing}
+          onclick={(event) => refreshList(event.currentTarget)}
+        >{refreshing ? 'Refreshing…' : 'Refresh list'}</button>
+      {/if}
 
       <ul class="divide-y divide-base-300">
         {#each $activePasswords as password (password.name)}
@@ -85,8 +167,8 @@
             <button
               type="button"
               class="btn btn-error btn-outline btn-sm"
-              disabled={revokingName === password.name}
-              onclick={() => handleRevokePassword(password.name)}
+              disabled={revokingName !== null || refreshing}
+              onclick={(event) => handleRevokePassword(password.name, event.currentTarget)}
               aria-label={`Revoke app password ${password.name}`}
             >
               {revokingName === password.name ? 'Revoking…' : 'Revoke'}
