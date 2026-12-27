@@ -3,6 +3,7 @@ import Foundation
 import NIOCore
 import NIOPosix
 import NIOSSL
+import NIOTLS
 import SwanCore
 import SwanStorage
 
@@ -87,6 +88,7 @@ public struct NIOAuthenticatedSMTPTransport: Sendable {
 
     public init(group: MultiThreadedEventLoopGroup? = nil, additionalTrustRootsPEM: Data? = nil) throws {
         var tls = TLSConfiguration.makeClientConfiguration()
+        tls.certificateVerification = .fullVerification
         if let pem = additionalTrustRootsPEM {
             tls.trustRoots = .certificates(try NIOSSLCertificate.fromPEMBytes([UInt8](pem)))
         }
@@ -159,58 +161,66 @@ public struct NIOAuthenticatedSMTPTLSConnection: SMTPTLSConnectionWithDeadline {
     ) async throws -> NIOAuthenticatedSMTPTLSConnection {
         guard configuration.mode != .plaintextLab,
               let expected = configuration.expectedHostname,
-              !expected.isEmpty else {
+              !expected.isEmpty,
+              let senderUsername = configuration.username,
+              Self.safeSenderUsername(senderUsername) else {
             throw MailpitSMTPDeliveryError.invalidConfiguration
         }
+        let connectRemaining = try Self.remainingTimeAmount(until: deadline)
+        let boundedConnectTimeout = TimeAmount.nanoseconds(
+            min(connectRemaining.nanoseconds, TimeAmount.milliseconds(10_000).nanoseconds)
+        )
         let handler = NIOAuthenticatedSMTPClientHandler(
             configuration: configuration,
+            expectedHostname: expected,
+            senderUsername: senderUsername,
             tlsContext: tlsContext
         )
         let bootstrap = ClientBootstrap(group: group)
-            .connectTimeout(.milliseconds(10_000))
+            .connectTimeout(boundedConnectTimeout)
             .channelOption(
                 ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY),
                 value: 1
             )
             .channelInitializer { channel in
-                let pipeline = channel.pipeline
-                if configuration.mode == .implicitTLS {
-                    do {
+                do {
+                    if configuration.mode == .implicitTLS {
                         let tlsHandler = try NIOSSLClientHandler(
                             context: tlsContext,
                             serverHostname: expected
                         )
-                        return pipeline.addHandler(tlsHandler).flatMap {
-                            pipeline.addHandler(handler)
-                        }
-                    } catch {
-                        return channel.eventLoop.makeFailedFuture(error)
+                        try channel.pipeline.syncOperations.addHandler(tlsHandler)
                     }
+                    try channel.pipeline.syncOperations.addHandler(handler)
+                    return channel.eventLoop.makeSucceededFuture(())
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
                 }
-                return pipeline.addHandler(handler)
             }
-        let channel: Channel
-        do {
-            channel = try await bootstrap.connect(host: configuration.host, port: configuration.port).get()
-        } catch ChannelError.connectTimeout(_) {
-            throw MailpitSMTPDeliveryError.timedOut
-        } catch {
-            throw MailpitSMTPDeliveryError.unavailable
-        }
-        let connection = NIOAuthenticatedSMTPTLSConnection(
-            channel: channel,
-            handler: handler,
-            hostname: expected.lowercased()
+        let channel = try await Self.connectWithDeadline(
+            bootstrap: bootstrap,
+            host: configuration.host,
+            port: configuration.port,
+            timeout: connectRemaining
         )
+        let authenticatedHostname: String
         do {
-            try await handler.readyFuture.get()
+            authenticatedHostname = try await Self.awaitOnChannel(
+                channel: channel,
+                handler: handler,
+                deadline: deadline
+            ) {
+                handler.readyFuture
+            }
         } catch {
             try? await channel.close().get()
             throw error
         }
-        // A deadline observed at connect time applies to the whole session.
-        try await connection.applyDeadline(deadline)
-        return connection
+        return NIOAuthenticatedSMTPTLSConnection(
+            channel: channel,
+            handler: handler,
+            hostname: authenticatedHostname
+        )
     }
 
     public func authenticate(
@@ -232,12 +242,13 @@ public struct NIOAuthenticatedSMTPTLSConnection: SMTPTLSConnectionWithDeadline {
         mechanism: SMTPAuthMechanism,
         deadline: ContinuousClock.Instant
     ) async throws {
-        try await withTaskCancellationHandler {
-            try await handler.enqueue(.authenticate(username: username, password: password, mechanism: mechanism)).get()
-        } onCancel: {
-            channel.close(promise: nil)
+        try await Self.awaitOnChannel(
+            channel: channel,
+            handler: handler,
+            deadline: deadline
+        ) {
+            handler.enqueue(.authenticate(username: username, password: password, mechanism: mechanism))
         }
-        try await applyDeadline(deadline)
     }
 
     public func send(
@@ -259,35 +270,121 @@ public struct NIOAuthenticatedSMTPTLSConnection: SMTPTLSConnectionWithDeadline {
         guard Self.safeHeader(subject), Self.safeBody(body) else {
             throw MailpitSMTPDeliveryError.invalidMessage
         }
-        try await withTaskCancellationHandler {
-            try await handler.enqueue(.send(to: to.value, subject: subject, dotStuffedBody: Self.dotStuff(body))).get()
-        } onCancel: {
-            channel.close(promise: nil)
+        try await Self.awaitOnChannel(
+            channel: channel,
+            handler: handler,
+            deadline: deadline
+        ) {
+            handler.enqueue(.send(to: to.value, subject: subject, dotStuffedBody: Self.dotStuff(body)))
         }
-        try await applyDeadline(deadline)
     }
 
-    private func applyDeadline(_ deadline: ContinuousClock.Instant) async throws {
+    private static func remainingTimeAmount(
+        until deadline: ContinuousClock.Instant
+    ) throws -> TimeAmount {
         let now = ContinuousClock.now
         guard deadline > now else {
-            channel.close(promise: nil)
             throw MailpitSMTPDeliveryError.timedOut
         }
         let duration = now.duration(to: deadline)
         let seconds = duration.components.seconds
         let attoseconds = duration.components.attoseconds
         guard seconds >= 0, attoseconds >= 0 else {
-            channel.close(promise: nil)
             throw MailpitSMTPDeliveryError.timedOut
         }
-        let nanoseconds = seconds * 1_000_000_000 + attoseconds / 1_000_000_000
-        guard nanoseconds <= Int64.max else {
-            channel.close(promise: nil)
+        let (secNanos, secOverflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+        let subNanos = attoseconds / 1_000_000_000
+        let (totalNanos, addOverflow) = secNanos.addingReportingOverflow(subNanos)
+        if secOverflow || addOverflow {
+            return .nanoseconds(Int64.max)
+        }
+        guard totalNanos > 0 else {
             throw MailpitSMTPDeliveryError.timedOut
         }
-        try await channel.eventLoop.scheduleTask(in: .nanoseconds(nanoseconds)) {
-            self.channel.close(promise: nil)
-        }.futureResult.get()
+        return .nanoseconds(totalNanos)
+    }
+
+    private static func connectWithDeadline(
+        bootstrap: ClientBootstrap,
+        host: String,
+        port: Int,
+        timeout: TimeAmount
+    ) async throws -> Channel {
+        let connectFuture = bootstrap.connect(host: host, port: port)
+        let eventLoop = connectFuture.eventLoop
+        let promise = eventLoop.makePromise(of: Channel.self)
+        let state = ConnectTimeoutState()
+
+        let timeoutTask = eventLoop.scheduleTask(in: timeout) {
+            if state.markResolved() {
+                promise.fail(MailpitSMTPDeliveryError.timedOut)
+            }
+        }
+        connectFuture.whenComplete { result in
+            timeoutTask.cancel()
+            switch result {
+            case let .success(channel):
+                if state.markResolved() {
+                    promise.succeed(channel)
+                } else {
+                    channel.close(promise: nil)
+                }
+            case let .failure(error):
+                if state.markResolved() {
+                    if case ChannelError.connectTimeout = error {
+                        promise.fail(MailpitSMTPDeliveryError.timedOut)
+                    } else {
+                        promise.fail(MailpitSMTPDeliveryError.unavailable)
+                    }
+                }
+            }
+        }
+        defer { timeoutTask.cancel() }
+        return try await withTaskCancellationHandler {
+            try await promise.futureResult.get()
+        } onCancel: {
+            timeoutTask.cancel()
+            if state.markResolved() {
+                promise.fail(CancellationError())
+            }
+        }
+    }
+
+    private static func awaitOnChannel<T: Sendable>(
+        channel: Channel,
+        handler: NIOAuthenticatedSMTPClientHandler,
+        deadline: ContinuousClock.Instant,
+        operation: () -> EventLoopFuture<T>
+    ) async throws -> T {
+        let remaining: TimeAmount
+        do {
+            remaining = try remainingTimeAmount(until: deadline)
+        } catch {
+            handler.timeout()
+            throw error
+        }
+        let future = operation()
+        let timeoutTask = channel.eventLoop.scheduleTask(in: remaining) {
+            handler.failOnEventLoop(.timedOut)
+        }
+        future.whenComplete { _ in
+            timeoutTask.cancel()
+        }
+        defer { timeoutTask.cancel() }
+        return try await withTaskCancellationHandler {
+            try await future.get()
+        } onCancel: {
+            timeoutTask.cancel()
+            channel.close(promise: nil)
+        }
+    }
+
+    private static func safeSenderUsername(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        return !bytes.isEmpty
+            && bytes.allSatisfy {
+                (0x21 ... 0x7e).contains($0) && $0 != 0x3c && $0 != 0x3e
+            }
     }
 
     private static func safeHeader(_ value: String) -> Bool {
@@ -311,6 +408,19 @@ public struct NIOAuthenticatedSMTPTLSConnection: SMTPTLSConnectionWithDeadline {
         value.split(separator: "\n", omittingEmptySubsequences: false).map { line in
             line.first == "." ? ".\(line)" : String(line)
         }.joined(separator: "\r\n")
+    }
+}
+
+private final class ConnectTimeoutState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resolved = false
+
+    func markResolved() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resolved else { return false }
+        resolved = true
+        return true
     }
 }
 
@@ -357,8 +467,12 @@ private final class NIOAuthenticatedSMTPClientHandler:
     private static let maximumBytesPerReply = 8 * 1_024
 
     private let configuration: AuthenticatedSMTPConfiguration
+    private let expectedHostname: String
+    private let senderUsername: String
     private let tlsContext: NIOSSLContext
-    private var readyPromise: EventLoopPromise<Void>?
+    private var readyPromise: EventLoopPromise<String>?
+    private var readyFutureStorage: EventLoopFuture<String>?
+    private var verifiedHostname: String?
     private var context: ChannelHandlerContext?
 
     private var phase = Phase.greeting
@@ -373,28 +487,56 @@ private final class NIOAuthenticatedSMTPClientHandler:
     private var multilineCode: Int?
     private var completed = false
 
-    init(configuration: AuthenticatedSMTPConfiguration, tlsContext: NIOSSLContext) {
+    init(
+        configuration: AuthenticatedSMTPConfiguration,
+        expectedHostname: String,
+        senderUsername: String,
+        tlsContext: NIOSSLContext
+    ) {
         self.configuration = configuration
+        self.expectedHostname = expectedHostname
+        self.senderUsername = senderUsername
         self.tlsContext = tlsContext
     }
 
-    var readyFuture: EventLoopFuture<Void> {
+    var readyFuture: EventLoopFuture<String> {
         // `connect` calls this only after the channel initializer ran, so
         // `handlerAdded` has already created the promise on the channel's
         // event loop.
-        readyPromise!.futureResult
+        readyFutureStorage!
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
         self.context = context
-        readyPromise = context.eventLoop.makePromise(of: Void.self)
+        let promise = context.eventLoop.makePromise(of: String.self)
+        readyPromise = promise
+        readyFutureStorage = promise.futureResult
     }
 
     func channelActive(context: ChannelHandlerContext) {
         context.fireChannelActive()
     }
 
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if let tlsEvent = event as? TLSUserEvent,
+           case .handshakeCompleted = tlsEvent {
+            guard !completed else { return }
+            verifiedHostname = expectedHostname.lowercased()
+            if phase == .tlsHandshake {
+                phase = .ehloAfterTLS
+                send("EHLO swan\r\n", context: context)
+            }
+            return
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        guard !completed else { return }
+        guard phase != .tlsHandshake else {
+            fail(.protocolViolation)
+            return
+        }
         var bytes = unwrapInboundIn(data)
         totalReplyBytes += bytes.readableBytes
         guard totalReplyBytes <= Self.maximumReplyBytes else {
@@ -407,12 +549,28 @@ private final class NIOAuthenticatedSMTPClientHandler:
 
     func channelInactive(context _: ChannelHandlerContext) {
         if !completed {
+            completed = true
             completeAll(.unavailable)
         }
     }
 
     func errorCaught(context _: ChannelHandlerContext, error _: any Error) {
         fail(.unavailable)
+    }
+
+    func timeout() {
+        guard let context else { return }
+        if context.eventLoop.inEventLoop {
+            fail(.timedOut)
+        } else {
+            context.eventLoop.execute {
+                self.fail(.timedOut)
+            }
+        }
+    }
+
+    func failOnEventLoop(_ error: MailpitSMTPDeliveryError) {
+        fail(error)
     }
 
     func enqueue(_ operation: NIOAuthenticatedSMTPOperation) -> EventLoopFuture<Void> {
@@ -441,7 +599,7 @@ private final class NIOAuthenticatedSMTPClientHandler:
         case let .send(to, subject, body):
             _ = (subject, body)
             phase = .mail
-            send("MAIL FROM:<\(configuration.username ?? "")>\r\n", context: context)
+            send("MAIL FROM:<\(senderUsername)>\r\n", context: context)
             _ = to
         }
     }
@@ -467,6 +625,7 @@ private final class NIOAuthenticatedSMTPClientHandler:
 
     private func parseLines(_ context: ChannelHandlerContext) {
         while !completed,
+              phase != .tlsHandshake,
               let lineFeed = inbound.readableBytesView.firstIndex(of: 0x0a) {
             let start = inbound.readerIndex
             guard lineFeed > start,
@@ -541,30 +700,29 @@ private final class NIOAuthenticatedSMTPClientHandler:
                 phase = .startTLS
                 send("STARTTLS\r\n", context: context)
             } else {
+                guard let verifiedHostname else {
+                    fail(.unavailable)
+                    return
+                }
                 phase = .finished
-                readyPromise?.succeed(())
+                succeedReady(verifiedHostname)
             }
         case .startTLS:
             guard code == 220 else {
                 fail(.protocolViolation)
                 return
             }
+            guard inbound.readableBytes == 0 else {
+                fail(.protocolViolation)
+                return
+            }
             phase = .tlsHandshake
             do {
-                let handler = try NIOSSLClientHandler(
+                let tlsHandler = try NIOSSLClientHandler(
                     context: tlsContext,
-                    serverHostname: configuration.expectedHostname ?? configuration.host
+                    serverHostname: expectedHostname
                 )
-                context.pipeline.addHandler(handler).whenComplete { [weak self] result in
-                    guard let self else { return }
-                    switch result {
-                    case .success:
-                        self.phase = .ehloAfterTLS
-                        self.send("EHLO swan\r\n", context: context)
-                    case .failure:
-                        self.fail(.unavailable)
-                    }
-                }
+                try context.pipeline.syncOperations.addHandler(tlsHandler, position: .first)
             } catch {
                 fail(.unavailable)
             }
@@ -573,8 +731,12 @@ private final class NIOAuthenticatedSMTPClientHandler:
                 fail(.protocolViolation)
                 return
             }
+            guard let verifiedHostname else {
+                fail(.unavailable)
+                return
+            }
             phase = .finished
-            readyPromise?.succeed(())
+            succeedReady(verifiedHostname)
         case .tlsHandshake:
             // During the TLS handshake the NIOSSL handler consumes the
             // channel bytes; an SMTP reply here is a protocol violation.
@@ -638,7 +800,7 @@ private final class NIOAuthenticatedSMTPClientHandler:
             phase = .acceptance
             if case let .send(to, subject, body) = pending?.operation {
                 let terminatedBody = body.hasSuffix("\r\n") ? body : "\(body)\r\n"
-                let dataCommand = "From: <\(configuration.username ?? "")>\r\n"
+                let dataCommand = "From: <\(senderUsername)>\r\n"
                     + "To: <\(to)>\r\n"
                     + "Subject: \(subject)\r\n"
                     + "MIME-Version: 1.0\r\n"
@@ -697,6 +859,12 @@ private final class NIOAuthenticatedSMTPClientHandler:
         completeAll(error)
     }
 
+    private func succeedReady(_ hostname: String) {
+        let promise = readyPromise
+        readyPromise = nil
+        promise?.succeed(hostname)
+    }
+
     private func completeAll(_ error: MailpitSMTPDeliveryError) {
         if let pending {
             pending.promise.fail(error)
@@ -706,17 +874,10 @@ private final class NIOAuthenticatedSMTPClientHandler:
             queued.promise.fail(error)
         }
         pendingQueue.removeAll()
-        if let readyPromise, !readyPromise.futureResult.isFulfilled {
+        if let readyPromise {
+            self.readyPromise = nil
             readyPromise.fail(error)
         }
         context?.close(promise: nil)
-    }
-}
-
-private extension EventLoopFuture {
-    var isFulfilled: Bool {
-        var fulfilled = false
-        whenComplete { _ in fulfilled = true }
-        return fulfilled
     }
 }
