@@ -229,12 +229,20 @@
     onclick={() => heading?.focus()}
   >Skip to account content</button>
   <header class="portal-header">
-    <div class="portal-width flex items-center gap-3 py-4">
+    <div class="portal-width flex flex-wrap items-center gap-x-3 gap-y-2 py-4 sm:flex-nowrap">
       {@render wordmark()}
-      <span class="ms-auto min-w-0 truncate font-medium" title={$currentAccount?.handle}>
-        {#if $currentAccount?.handle}@{$currentAccount.handle}{/if}
+      <span
+        id="signed-in-account"
+        class="order-last min-w-0 basis-full text-sm font-medium wrap-anywhere sm:order-none sm:ms-auto sm:basis-auto sm:text-base"
+      >
+        {#if $currentAccount?.handle}@{$currentAccount.handle}{:else}{$currentAccount?.did}{/if}
       </span>
-      <button type="button" class="btn btn-outline shrink-0" onclick={signOut}>Sign out</button>
+      <button
+        type="button"
+        class="btn btn-outline ms-auto shrink-0 sm:ms-0"
+        aria-describedby="signed-in-account"
+        onclick={signOut}
+      >Sign out</button>
     </div>
   </header>
 

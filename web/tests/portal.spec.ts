@@ -86,6 +86,26 @@ test.describe('account settings using fixture snapshots', () => {
     }
   });
 
+  test('shows the complete account and identifies it on the keyboard sign-out action', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    const handle = 'reader.personal-account-with-a-very-long-name.example.test';
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: {
+      ...snapshot, account: { ...account, handle }
+    } }));
+    await page.goto('/account#sessions');
+    const header = page.getByRole('banner');
+    const identity = header.getByText('@' + handle, { exact: true });
+    await expect(identity).toBeInViewport();
+    expect(await identity.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    const signOut = header.getByRole('button', { name: 'Sign out', exact: true });
+    await page.getByRole('button', { name: 'Skip to account content' }).focus();
+    await tabToButton(page);
+    await expect(signOut).toBeFocused();
+    await expect(signOut).toHaveAccessibleDescription('@' + handle);
+    await tabToButton(page);
+    await expect(page.getByRole('combobox', { name: 'Account section' })).toBeFocused();
+  });
+
   test('compact section picker keeps focus through native typeahead', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 568 });
     await page.route('**/account/api/portal', (route) => route.fulfill({ json: snapshot }));
