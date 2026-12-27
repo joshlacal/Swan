@@ -1,102 +1,113 @@
 <script lang="ts">
   import {
-    portal,
     currentAccount,
     currentIdentity,
     activeSessions,
     activeApps,
-    activeFactors
+    activePasswords,
+    enabledFactors,
+    type NavigationSection
   } from '$lib/stores/portal';
   import { modals } from '$lib/stores/modals';
+  import CopyButton from '$lib/components/ui/CopyButton.svelte';
+  import SectionIcon from '$lib/components/ui/SectionIcon.svelte';
+
+  let { onSelect }: { onSelect: (section: NavigationSection) => void } = $props();
+
+  const hasRecovery = $derived($enabledFactors.some((factor) => factor.kind === 'recoveryCode'));
+  const signInMethods = $derived(
+    $enabledFactors.filter((factor) => factor.kind === 'passkey' || factor.kind === 'totp')
+  );
 </script>
 
-<div class="flex flex-col gap-6">
-  <!-- Account Stats Grid -->
-  <section aria-label="Account overview statistics" class="stats stats-vertical sm:stats-horizontal bg-base-100 shadow-sm border border-base-200 w-full">
-    <div class="stat">
-      <div class="stat-title text-xs font-mono font-semibold uppercase tracking-wider text-base-content/60">Identity</div>
-      <div class="stat-value text-2xl font-semibold">{$currentIdentity?.method === 'didWeb' ? 'did:web' : 'PLC'}</div>
-      <div class="stat-desc mt-1">
-        <span class="badge badge-sm badge-success">{$currentIdentity?.state ?? 'Active'}</span>
+{#snippet accessRow(section: NavigationSection, label: string, summary: string | number)}
+  <button type="button" class="access-row" onclick={() => onSelect(section)}>
+    <SectionIcon {section} />
+    <span class="font-medium">{label}</span>
+    <span class="text-sm text-base-content/80 text-end">{summary}</span>
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+      <path d="m6 3 5 5-5 5"/>
+    </svg>
+  </button>
+{/snippet}
+
+<div class="grid gap-5">
+  <section class="identity-panel" aria-label="Account identity">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h2 class="text-xl font-semibold">{#if $currentAccount?.handle}@{$currentAccount.handle}{:else}Account{/if}</h2>
+      <button type="button" class="btn btn-ghost text-primary" onclick={() => onSelect('profile')}>
+        View profile
+      </button>
+    </div>
+    {#if $currentAccount?.did}
+      <div class="flex items-center gap-2">
+        <span class="font-mono text-sm break-all">{$currentAccount.did}</span>
+        <CopyButton text={$currentAccount.did} title="Copy DID" variant="icon" />
       </div>
-    </div>
-    <div class="stat">
-      <div class="stat-title text-xs font-mono font-semibold uppercase tracking-wider text-base-content/60">Active sessions</div>
-      <div class="stat-value text-2xl font-semibold">{$activeSessions.length}</div>
-      <div class="stat-desc mt-1">Connected devices</div>
-    </div>
-    <div class="stat">
-      <div class="stat-title text-xs font-mono font-semibold uppercase tracking-wider text-base-content/60">Connected apps</div>
-      <div class="stat-value text-2xl font-semibold">{$activeApps.length}</div>
-      <div class="stat-desc mt-1">Authorized OAuth clients</div>
-    </div>
-    <div class="stat">
-      <div class="stat-title text-xs font-mono font-semibold uppercase tracking-wider text-base-content/60">Auth factors</div>
-      <div class="stat-value text-2xl font-semibold">{$activeFactors.length}</div>
-      <div class="stat-desc mt-1">Enrolled credentials</div>
+    {/if}
+    <p class="text-sm mt-2">
+      Identity status
+      <span class="font-semibold capitalize">{$currentIdentity?.state || 'Unavailable'}</span>
+    </p>
+  </section>
+
+  <section class="card bg-base-100 border border-base-300" aria-labelledby="access-heading">
+    <h2 class="px-5 pt-5 pb-2 font-semibold text-lg" id="access-heading">Account access</h2>
+    <div class="divide-y divide-base-200">
+      {@render accessRow('security', 'Passkeys & authenticators', signInMethods.length)}
+      {@render accessRow('recovery', 'Recovery codes', hasRecovery ? 'Configured' : 'Not configured')}
+      {@render accessRow('sessions', 'Active sessions', $activeSessions.length)}
+      {@render accessRow('apps', 'Connected apps', $activeApps.length)}
+      {@render accessRow('passwords', 'App passwords', $activePasswords.length)}
     </div>
   </section>
 
-  <!-- Identity & Sessions Panels -->
-  <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-    <section class="card bg-base-100 shadow-sm border border-base-200">
-      <div class="card-body gap-4">
-        <div class="flex items-start justify-between gap-4">
-          <div>
-            <span class="text-xs font-mono font-semibold uppercase tracking-wider text-base-content/60">Identity</span>
-            <h2 class="card-title text-lg mt-1">Account identifier</h2>
-          </div>
-          <button type="button" class="btn btn-ghost btn-sm" onclick={() => portal.selectTab('profile')}>
-            Manage
-          </button>
-        </div>
-
-        <div class="flex items-center justify-between gap-4 p-4 rounded-lg bg-base-200/60 border border-base-200">
-          <div class="min-w-0">
-            <div class="font-semibold text-base">@{$currentAccount?.handle || 'swan-user'}</div>
-            <div class="font-mono break-all text-xs text-base-content/60 mt-1">{$currentAccount?.did || 'did:plc:...'}</div>
-          </div>
-          <span class="badge badge-success shrink-0">Verified</span>
-        </div>
-      </div>
-    </section>
-
-    <section class="card bg-base-100 shadow-sm border border-base-200">
-      <div class="card-body gap-4">
-        <div>
-          <span class="text-xs font-mono font-semibold uppercase tracking-wider text-base-content/60">Sessions</span>
-          <h2 class="card-title text-lg mt-1">Device access</h2>
-        </div>
-        <p class="text-sm text-base-content/70">
-          Review active devices with access to your account.
-        </p>
-        <div class="card-actions mt-auto pt-2">
-          <button type="button" class="btn btn-outline btn-sm" onclick={() => portal.selectTab('sessions')}>
-            Review sessions
-          </button>
-        </div>
-      </div>
-    </section>
-  </div>
-
-  <!-- Quick Actions -->
-  <section class="card bg-base-100 shadow-sm border border-base-200">
-    <div class="card-body gap-4">
-      <div>
-        <span class="text-xs font-mono font-semibold uppercase tracking-wider text-base-content/60">Shortcuts</span>
-        <h2 class="card-title text-lg mt-1">Quick actions</h2>
-      </div>
-      <div class="flex flex-wrap gap-3 pt-1">
-        <button type="button" class="btn btn-primary btn-sm" onclick={() => modals.open('passkey-enroll')}>
-          Add passkey
-        </button>
-        <button type="button" class="btn btn-outline btn-sm" onclick={() => modals.open('app-password')}>
-          Add app password
-        </button>
-        <button type="button" class="btn btn-outline btn-sm" onclick={() => modals.open('export')}>
-          Export data
-        </button>
-      </div>
+  <section aria-labelledby="actions-heading">
+    <h2 class="font-semibold text-lg mb-3" id="actions-heading">Quick actions</h2>
+    <div class="flex flex-wrap gap-3">
+      <button type="button" class="btn btn-primary" onclick={() => modals.open('passkey-enroll')}>
+        Add passkey
+      </button>
+      <button type="button" class="btn" onclick={() => modals.open('app-password')}>
+        Add app password
+      </button>
+      <button type="button" class="btn" onclick={() => modals.open('export')}>
+        Export data
+      </button>
     </div>
   </section>
 </div>
+
+<style>
+  .identity-panel {
+    padding: 1rem 1.25rem 1.25rem;
+    background: var(--swan-tint);
+    border-radius: var(--radius-box);
+  }
+  .access-row {
+    cursor: pointer;
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    align-items: center;
+    gap: .75rem;
+    width: 100%;
+    padding: 1rem 1.25rem;
+    text-align: start;
+  }
+  .access-row:last-child {
+    border-radius: 0 0 var(--radius-box) var(--radius-box);
+  }
+  .access-row:hover {
+    background-color: var(--swan-tint);
+  }
+  .access-row :global(svg) {
+    color: var(--color-primary);
+  }
+  @media (max-width: 26rem) {
+    .access-row {
+      gap: .5rem;
+      padding: 1rem;
+      font-size: .875rem;
+    }
+  }
+</style>

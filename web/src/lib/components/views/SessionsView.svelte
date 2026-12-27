@@ -64,68 +64,36 @@
       </div>
 
       <p class="text-sm text-base-content/70">
-        Active management sessions and clients signed into this account. Revoking a session deletes its authentication tokens immediately.
+        Review signed-in browsers and apps. Revoking a session signs that client out.
       </p>
 
-      <div class="overflow-x-auto">
-        {#if $activeSessions.length === 0}
-          <div class="py-8 text-center text-sm text-base-content/60">No active sessions found.</div>
+      <ul class="divide-y divide-base-300">
+        {#each $activeSessions as session (session.id)}
+          <li class="flex flex-wrap items-center justify-between gap-3 py-4">
+            <div class="min-w-0">
+              <h3 class="font-medium">{session.label}</h3>
+              <p class="mt-1 text-sm text-base-content/75">
+                <span class="capitalize">{session.kind}</span> · {session.lastSeen}
+              </p>
+            </div>
+            {#if session.current}
+              <span class="badge badge-neutral">This session</span>
+            {:else}
+              <button
+                type="button"
+                class="btn btn-error btn-outline btn-sm"
+                disabled={revokingId === session.id}
+                onclick={() => handleRevokeSession(session.id, session.label)}
+                aria-label={`Revoke session ${session.label}`}
+              >
+                {revokingId === session.id ? 'Revoking…' : 'Revoke'}
+              </button>
+            {/if}
+          </li>
         {:else}
-          <table class="table table-sm">
-            <thead>
-              <tr>
-                <th>Client</th>
-                <th>Kind</th>
-                <th>Last seen</th>
-                <th class="text-end">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each $activeSessions as session (session.id)}
-                <tr>
-                  <td>
-                    <div class="flex items-center gap-2">
-                      <span class="font-medium text-base-content">{session.label}</span>
-                      {#if session.current}
-                        <span class="badge badge-neutral badge-sm">Current</span>
-                      {/if}
-                    </div>
-                  </td>
-                  <td>
-                    <span class="capitalize text-base-content/70">{session.kind}</span>
-                  </td>
-                  <td>
-                    <span class="text-xs text-base-content/70">{session.lastSeen}</span>
-                  </td>
-                  <td class="text-end">
-                    {#if session.current}
-                      <span class="text-xs text-base-content/60">(This device)</span>
-                    {:else}
-                      <button
-                        type="button"
-                        class="btn btn-error btn-xs"
-                        disabled={revokingId === session.id}
-                        onclick={() => handleRevokeSession(session.id, session.label)}
-                        aria-label={`Revoke session ${session.label}`}
-                      >
-                        {#if revokingId === session.id}
-                          <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>
-                        {:else}
-                          Revoke
-                        {/if}
-                      </button>
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        {/if}
-      </div>
-
-      <div class="alert alert-warning/10 text-xs text-base-content/80 mt-2">
-        <span>Revoking a session invalidates its refresh token and disconnects open subscriptions immediately.</span>
-      </div>
+          <li class="py-8 text-center text-sm text-base-content/60">No active sessions found.</li>
+        {/each}
+      </ul>
     </div>
   </section>
 </div>

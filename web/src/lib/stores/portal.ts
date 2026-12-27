@@ -107,3 +107,9 @@ export const activeSessions = derived(portal, ($p): Session[] => $p.snapshot?.se
 export const activeApps = derived(portal, ($p): ConnectedApp[] => $p.snapshot?.apps ?? []);
 export const activePasswords = derived(portal, ($p): AppPassword[] => $p.snapshot?.passwords ?? []);
 export const activeFactors = derived(portal, ($p): Factor[] => $p.snapshot?.factors ?? []);
+
+// The Swift snapshot represents enabled flags as strings. Only count explicit
+// positive values in portal views, without altering the step-up input.
+export const enabledFactors = derived(activeFactors, (factors) =>
+  factors.filter((factor) => factor.enabled === true || factor.enabled === 'true')
+);

@@ -11,7 +11,7 @@
   const handle = $derived($currentAccount?.handle || '');
   const did = $derived($currentAccount?.did || '');
   const email = $derived($currentAccount?.email || null);
-  const lifecycle = $derived($currentAccount?.lifecycle || 'active');
+  const lifecycle = $derived($currentAccount?.lifecycle || 'unavailable');
 
   async function reverifyDomain() {
     reverifying = true;
@@ -42,7 +42,7 @@
         </span>
       </div>
       <p class="text-sm text-base-content/70">
-        Public identity and contact information for this account.
+        Your public identity and registered email address.
       </p>
 
       <div class="flex flex-col divide-y divide-base-200 border-t border-b border-base-200 mt-2">
@@ -53,7 +53,7 @@
           </div>
           {#if handle}
             <div class="shrink-0">
-              <CopyButton text={handle} label="Copy handle" />
+              <CopyButton text={handle} label="Copy handle" title="Copy handle" />
             </div>
           {/if}
         </div>
@@ -65,7 +65,7 @@
           </div>
           {#if did}
             <div class="shrink-0">
-              <CopyButton text={did} label="Copy DID" />
+              <CopyButton text={did} label="Copy DID" title="Copy DID" />
             </div>
           {/if}
         </div>
@@ -80,10 +80,10 @@
         <div class="flex items-center justify-between py-3 gap-4">
           <div class="min-w-0">
             <div class="text-xs font-mono font-semibold uppercase tracking-wider text-base-content/60">Identity method</div>
-            <div class="text-sm mt-0.5">{isDidWeb ? 'Custom domain (did:web)' : 'PLC directory (did:plc)'}</div>
+            <div class="text-sm mt-0.5">{isDidWeb ? 'Custom domain (did:web)' : $currentIdentity?.method === 'plc' ? 'PLC directory (did:plc)' : ($currentIdentity?.method || 'Unavailable')}</div>
           </div>
-          <span class="badge badge-success shrink-0">
-            {$currentIdentity?.state === 'active' ? 'Active' : ($currentIdentity?.state ?? 'Verified')}
+          <span class="badge shrink-0 capitalize {$currentIdentity?.state === 'active' ? 'badge-success' : 'badge-neutral'}">
+            {$currentIdentity?.state || 'Unavailable'}
           </span>
         </div>
       </div>
@@ -105,7 +105,7 @@
 
         <div class="card card-border bg-base-200/60 p-4 flex flex-col gap-1">
           <div class="font-mono font-semibold text-sm break-all">did:web:{handle}</div>
-          <div class="text-xs text-base-content/60">Method: did:web · State: {$currentIdentity?.state || 'Active'}</div>
+          <div class="text-xs text-base-content/60">Method: did:web · State: {$currentIdentity?.state || 'Unavailable'}</div>
         </div>
 
         <div class="flex flex-wrap gap-3 pt-2">

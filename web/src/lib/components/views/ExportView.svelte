@@ -52,7 +52,7 @@
         <h3 class="font-medium text-sm mb-2">Export package contents</h3>
         <ul class="list-disc list-inside space-y-1 text-xs text-base-content/80">
           <li>Full AT Protocol repository checkout (<span class="font-mono">com.atproto.repo.getRepo</span>)</li>
-          <li>Account profile metadata for <span class="font-mono">@{$currentAccount?.handle || 'swan-user'}</span></li>
+          <li>Account profile metadata{#if $currentAccount?.handle} for <span class="font-mono">@{$currentAccount.handle}</span>{/if}</li>
           <li>Signing key metadata and DID document representation</li>
           <li>Active factor public configurations (passkeys, TOTP registrations)</li>
           <li>Portable to any standard AT Protocol Personal Data Server (PDS)</li>

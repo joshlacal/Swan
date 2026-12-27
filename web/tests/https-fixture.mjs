@@ -28,7 +28,7 @@ const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }
     response.setHeader('Content-Type', 'application/json'); response.end(JSON.stringify(snapshot)); return;
   }
   if (url.pathname === '/oauth/authorize') {
-    response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><link rel="stylesheet" href="/account/auth-tokens.css"><main class="swan-auth"><h1>Sign in to <em>your data.</em></h1></main>'); return;
+    response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><style>main { max-width: 28rem; margin: auto }</style><main class="swan-auth"><h1>Sign in to <em>your data.</em></h1></main>'); return;
   }
   const relative = url.pathname.replace('/account/', '') || 'index.html';
   const file = join(process.cwd(), 'build', relative.includes('.') ? relative : 'index.html');
