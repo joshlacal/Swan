@@ -86,6 +86,40 @@ test.describe('account settings using fixture snapshots', () => {
     }
   });
 
+  for (const [section, opener, action] of [
+    ['recovery', 'Replace recovery codes', 'Rotate recovery codes'],
+    ['passwords', 'Create password', 'Create password']
+  ]) {
+    test(`${section} dialog keeps Cancel and the primary action reachable with enlarged text`, async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.route('**/account/api/portal', (route) => route.fulfill({ json: snapshot }));
+      await page.goto('/account#' + section);
+      const trigger = page.getByRole('main').getByRole('button', { name: opener });
+      for (const size of ['100%', '200%']) {
+        await page.evaluate((value) => { document.documentElement.style.fontSize = value; }, size);
+        await trigger.press('Enter');
+        const dialog = page.getByRole('dialog');
+        const cancel = dialog.getByRole('button', { name: 'Cancel' });
+        if (section === 'passwords') {
+          const field = dialog.getByRole('textbox', { name: 'App name or device' });
+          await expect(field).toBeFocused();
+          await field.fill('My reader');
+        } else {
+          await expect(cancel).toBeFocused();
+        }
+        for (const button of [dialog.getByRole('button', { name: action }), cancel]) {
+          await button.focus();
+          await expect(button).toBeInViewport({ ratio: 1 });
+          expect(await button.evaluate((el) => el.scrollHeight <= el.clientHeight)).toBe(true);
+        }
+        expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await page.keyboard.press('Enter');
+        await expect(dialog).toHaveCount(0);
+        await expect(trigger).toBeFocused();
+      }
+    });
+  }
+
   test('shows the complete account and identifies it on the keyboard sign-out action', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 568 });
     const handle = 'reader.personal-account-with-a-very-long-name.example.test';
