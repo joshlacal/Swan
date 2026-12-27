@@ -158,6 +158,70 @@ test.describe('account settings using fixture snapshots', () => {
 
   const phone = { id: 'phone', label: 'Phone', kind: 'oauth', lastSeen: 'yesterday', current: false };
 
+  test('keyboard revocation identifies the individual grant even for the same client and date', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    const name = 'https://reader.example.test/oauth/client-metadata.json';
+    const first = { ...snapshot.apps[0], name, id: '12345678-1234-1234-1234-123456789012' };
+    const second = { ...first, id: '23456789-1234-1234-1234-123456789012' };
+    let apps = [first, second];
+    await page.route('**/account/api/portal', (route) => route.fulfill({ json: { ...snapshot, apps } }));
+    await page.route('**/account/api/connected-apps/*', (route) => {
+      if (route.request().method() !== 'DELETE' || !route.request().url().endsWith('/' + first.id)) {
+        return route.abort();
+      }
+      apps = [second];
+      return route.fulfill({ json: {} });
+    });
+    await page.goto('/account#apps');
+    const actions = page.getByRole('button', { name: 'Revoke access for ' + name });
+    await expect(actions).toHaveCount(2);
+    await expect(actions.first()).toHaveAccessibleName(new RegExp(first.id));
+    await expect(actions.last()).toHaveAccessibleName(new RegExp(second.id));
+    await actions.first().press('Enter');
+    await expect(actions).toHaveCount(1);
+    const result = page.getByRole('main').getByRole('status');
+    await expect(result).toBeFocused();
+    await expect(result).toContainText('Grant revoked.');
+    await expect(result).toContainText(first.id);
+    await expect(result).toContainText(name);
+    await expect(result).toBeInViewport();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await tabToButton(page);
+    await expect(actions).toBeFocused();
+  });
+
+  test('revoke failure allows keyboard retry and refresh failure preserves the successful outcome', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 800 });
+    let revoked = false;
+    await page.route('**/account/api/portal', (route) => revoked
+      ? route.fulfill({ status: 500, json: { message: 'Unavailable' } })
+      : route.fulfill({ json: snapshot }));
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    let attempts = 0;
+    await page.route('**/account/api/connected-apps/example', async (route) => {
+      if (++attempts === 1) return route.fulfill({ status: 500, json: { message: 'Please retry.' } });
+      await pending;
+      revoked = true;
+      return route.fulfill({ json: {} });
+    });
+    await page.goto('/account#apps');
+    const revoke = page.getByRole('button', { name: /Revoke access for Example client/ });
+    const result = page.getByRole('main').getByRole('status');
+    await revoke.press('Enter');
+    await expect(result).toContainText('Please retry.');
+    await expect(revoke).toBeFocused();
+    await revoke.press('Enter');
+    await expect(revoke).toBeDisabled();
+    const picker = page.getByRole('combobox', { name: 'Account section' });
+    await picker.focus();
+    release();
+    await expect(result).toContainText('Grant revoked.');
+    await expect(result).toContainText('Refresh to see the current list.');
+    await expect(page.getByRole('button', { name: 'Revoked grant example' })).toBeDisabled();
+    await expect(picker).toBeFocused();
+  });
+
   test('keyboard sign-out keeps long device names clear of the next action', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 740 });
     await page.emulateMedia({ colorScheme: 'light' });
