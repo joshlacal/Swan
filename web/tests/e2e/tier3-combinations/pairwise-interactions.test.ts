@@ -258,7 +258,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
     const sess3 = backend.createSession(TEST_DID, { label: 'Linux Firefox', activeCookie: false });
 
     // Elevate current session for session administration
-    const curCookie = backend.getCookie('__Secure-swan_management')!;
+    const curCookie = backend.getCookie('__Host-swan_management')!;
     backend.elevateSession(curCookie);
 
     let snap = await api.fetchSnapshot();
@@ -284,7 +284,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
     // 5. Logout
     const logoutResp = await api.logout();
     expect(logoutResp.accepted).toBe(true);
-    expect(backend.getCookie('__Secure-swan_management')).toBeUndefined();
+    expect(backend.getCookie('__Host-swan_management')).toBeUndefined();
   });
 
   /**
@@ -331,7 +331,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
    * App Password Creation -> Toast Notification -> Copy Button Interaction
    */
   it('T3-COMB-07 (F04 + F08 + F03): generates app password, triggers UI toast, and copies secret to clipboard', async () => {
-    const curCookie = backend.getCookie('__Secure-swan_management')!;
+    const curCookie = backend.getCookie('__Host-swan_management')!;
     backend.elevateSession(curCookie);
 
     // Open creation modal
@@ -372,7 +372,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
    * Data Export Request -> Status Tracker -> Navigation Tab Switch -> Download Notice
    */
   it('T3-COMB-08 (F13 + F05 + F16): requests repository export with step-up, persists state across view navigation, and tracks completion', async () => {
-    const curCookie = backend.getCookie('__Secure-swan_management')!;
+    const curCookie = backend.getCookie('__Host-swan_management')!;
     backend.elevateSession(curCookie);
 
     // Request data export
@@ -501,7 +501,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
    * Passkey Registration -> Virtual Authenticator -> Toast Confirmation
    */
   it('T3-COMB-13 (F09 + F02 + F04): generates WebAuthn attestation via virtual authenticator and dispatches toast confirmation', async () => {
-    const curCookie = backend.getCookie('__Secure-swan_management')!;
+    const curCookie = backend.getCookie('__Host-swan_management')!;
     backend.elevateSession(curCookie);
 
     const challengeResp = await api.requestPasskeyChallenge('Office iMac');
@@ -554,7 +554,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
    * did:web Domain Removal -> Revert to PLC -> DELETE Method Verification
    */
   it('T3-COMB-15 (F12 + F14 + F15): removes did:web custom domain binding and reverts identity projection to PLC', async () => {
-    const curCookie = backend.getCookie('__Secure-swan_management')!;
+    const curCookie = backend.getCookie('__Host-swan_management')!;
     backend.elevateSession(curCookie);
 
     // Initial binding
@@ -619,7 +619,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
    * Complete Factor Revocation Cascade (Passkey -> TOTP -> Recovery Codes Disabled)
    */
   it('T3-COMB-17 (F10 + F09 + F11): completely cascades factor revocations from passkey to TOTP down to zero active MFA factors', async () => {
-    const curCookie = backend.getCookie('__Secure-swan_management')!;
+    const curCookie = backend.getCookie('__Host-swan_management')!;
     backend.elevateSession(curCookie);
 
     // Setup factors
@@ -646,7 +646,7 @@ describe('Tier 3: Cross-Feature Pairwise Combinations', () => {
    * Multi-Scope App Password Creation -> List Filtering -> Immediate Deletion
    */
   it('T3-COMB-18 (F08 + F14 + F15): creates multiple app passwords with varied scopes and executes targeted deletion', async () => {
-    const curCookie = backend.getCookie('__Secure-swan_management')!;
+    const curCookie = backend.getCookie('__Host-swan_management')!;
     backend.elevateSession(curCookie);
 
     await api.createAppPassword({ name: 'Feed Reader', scopes: ['atproto'] });

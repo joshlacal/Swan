@@ -33,9 +33,10 @@ describe('Tier 1 - F19: Production Build & Deployment', () => {
 
     const indexHtml = fs.readFileSync(buildIndexPath, 'utf8');
     expect(indexHtml).toContain('_app/immutable');
+    expect(indexHtml).toContain("form-action 'self'");
   });
 
-  it('T1-F19-04: Security cookie policies enforce SameSite=Strict and Secure flags', async () => {
+  it('T1-F19-04: Security cookie policies enforce __Host- prefix, Path=/, HttpOnly, SameSite=Strict, and Secure flags', async () => {
     const env = setupTestEnv({ authenticated: false });
     const backend = env.backend;
 
@@ -43,6 +44,9 @@ describe('Tier 1 - F19: Production Build & Deployment', () => {
     const setCookie = resp.headers.get('set-cookie');
 
     expect(setCookie).toBeDefined();
+    expect(setCookie).toContain('__Host-swan_csrf_pre=');
+    expect(setCookie).toContain('Path=/;');
+    expect(setCookie).toContain('HttpOnly');
     expect(setCookie).toContain('SameSite=Strict');
     expect(setCookie).toContain('Secure');
 

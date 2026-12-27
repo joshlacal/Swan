@@ -23,9 +23,9 @@ public actor SwanInMemoryManagementPreAuthStore: SwanManagementPreAuthStore {
 }
 
 public actor SwanManagementSessionRuntime {
-    public static let sessionCookieName = "__Secure-swan_management"
-    public static let csrfCookieName = "swan_csrf"
-    public static let preAuthCookieName = "swan_csrf_pre"
+    public static let sessionCookieName = "__Host-swan_management"
+    public static let csrfCookieName = "__Host-swan_csrf"
+    public static let preAuthCookieName = "__Host-swan_csrf_pre"
 
     private let store: any ManagementSessionStore
     private let preAuthStore: any SwanManagementPreAuthStore

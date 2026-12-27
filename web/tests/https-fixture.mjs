@@ -21,7 +21,7 @@ const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }
   const url = new URL(request.url, 'https://127.0.0.1:3443');
   response.setHeader('Cache-Control', 'no-store');
   if (url.pathname === '/account/api/bootstrap') {
-    response.setHeader('Set-Cookie', 'swan_csrf_pre=fixture-token; Path=/account; Secure; SameSite=Strict');
+    response.setHeader('Set-Cookie', '__Host-swan_csrf_pre=fixture-token; Path=/; Secure; HttpOnly; SameSite=Strict');
     response.setHeader('Content-Type', 'application/json'); response.end(JSON.stringify({ csrf: 'fixture-token' })); return;
   }
   if (url.pathname === '/account/api/portal') {

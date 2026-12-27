@@ -177,12 +177,12 @@ describe('Tier 4: Real-World Application User Journeys', () => {
     expect(revokeAll.accepted).toBe(true);
 
     // Verify remote sessions cannot make requests
-    backend.setCookie('__Secure-swan_management', laptopSession1.sessionToken);
+    backend.setCookie('__Host-swan_management', laptopSession1.sessionToken);
     const staleResp = await fetch('/account/api/portal');
     expect(staleResp.status).toBe(401);
 
     // Restore Bob's active phone session
-    backend.setCookie('__Secure-swan_management', phoneSession.sessionToken);
+    backend.setCookie('__Host-swan_management', phoneSession.sessionToken);
 
     // 2. Purge all App Passwords
     portal.selectTab('passwords');
@@ -246,8 +246,8 @@ describe('Tier 4: Real-World Application User Journeys', () => {
     expect(claimData.nonce).toBe(reserve.nonce);
 
     // 3. Claim and bind domain under authenticated session
-    backend.setCookie('__Secure-swan_management', session.sessionToken);
-    backend.setCookie('swan_csrf', session.csrfToken);
+    backend.setCookie('__Host-swan_management', session.sessionToken);
+    backend.setCookie('__Host-swan_csrf', session.csrfToken);
 
     const claim = await api.claimDidWeb({ requestID: reserve.requestID });
     expect(claim.state).toBe('active');
@@ -465,7 +465,7 @@ describe('Tier 4: Real-World Application User Journeys', () => {
     expect(reLogin.snapshot.account.handle).toBe('grace.swan.place');
 
     // Elevate for app password creation
-    backend.elevateSession(backend.getCookie('__Secure-swan_management')!);
+    backend.elevateSession(backend.getCookie('__Host-swan_management')!);
 
     // Replay buffered form submission
     const replayedResp = await api.createAppPassword(pendingFormInput);

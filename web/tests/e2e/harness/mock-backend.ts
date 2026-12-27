@@ -2,7 +2,7 @@
  * Mock Swan Backend - Stateful In-Memory Backend Server for E2E and Integration Tests.
  *
  * Implements the full HTTP REST specification of the Swan Account Management Portal:
- * - CSRF verification (pre-auth swan_csrf_pre and authenticated swan_csrf / X-Swan-CSRF)
+ * - CSRF verification (pre-auth __Host-swan_csrf_pre and authenticated __Host-swan_csrf / X-Swan-CSRF)
  * - Origin and Sec-Fetch-Site validation
  * - Content-Type validation on mutations
  * - Single-use X-Swan-Step-Up receipt tokens
@@ -21,8 +21,8 @@ export interface MockAccount {
 
 export interface MockSession {
   id: string; // stable session identifier
-  sessionToken: string; // Cookie value in __Secure-swan_management
-  csrfToken: string; // Value in swan_csrf
+  sessionToken: string; // Cookie value in __Host-swan_management
+  csrfToken: string; // Value in __Host-swan_csrf
   accountDID: string;
   label: string;
   kind: 'management' | 'legacy';
@@ -246,8 +246,8 @@ export class MockSwanBackend {
     };
     this.sessions.set(sessionToken, session);
     if (options?.activeCookie !== false) {
-      this.cookies.set('__Secure-swan_management', sessionToken);
-      this.cookies.set('swan_csrf', csrfToken);
+      this.cookies.set('__Host-swan_management', sessionToken);
+      this.cookies.set('__Host-swan_csrf', csrfToken);
     }
     return session;
   }
@@ -581,7 +581,7 @@ export class MockSwanBackend {
       return makeResponse(
         200,
         { csrf: preAuthToken },
-        [`swan_csrf_pre=${preAuthToken}; Path=/account; Secure; SameSite=Strict`]
+        [`__Host-swan_csrf_pre=${preAuthToken}; Path=/; Secure; HttpOnly; SameSite=Strict`]
       );
     }
 
@@ -606,7 +606,7 @@ export class MockSwanBackend {
 
     // 3. POST /account/api/login
     if (apiPath === '/account/api/login' && method === 'POST') {
-      const preAuthCookie = requestCookies['swan_csrf_pre'];
+      const preAuthCookie = requestCookies['__Host-swan_csrf_pre'];
       const csrfHeader = getHeader('x-swan-csrf');
       if (!preAuthCookie || !csrfHeader || preAuthCookie !== csrfHeader || !this.preAuthTokens.has(preAuthCookie)) {
         return errorResponse(403, 'request_not_allowed', 'Request not allowed.');
@@ -682,16 +682,16 @@ export class MockSwanBackend {
         200,
         { snapshot, csrf: csrfToken },
         [
-          `__Secure-swan_management=${sessionToken}; Path=/account; Secure; HttpOnly; SameSite=Strict`,
-          `swan_csrf=${csrfToken}; Path=/account; Secure; SameSite=Strict`,
-          `swan_csrf_pre=; Path=/account; Secure; SameSite=Strict; Max-Age=0`
+          `__Host-swan_management=${sessionToken}; Path=/; Secure; HttpOnly; SameSite=Strict`,
+          `__Host-swan_csrf=${csrfToken}; Path=/; Secure; HttpOnly; SameSite=Strict`,
+          `__Host-swan_csrf_pre=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0`
         ]
       );
     }
 
     // 4. POST /account/api/login/factor-challenge
     if (apiPath === '/account/api/login/factor-challenge' && method === 'POST') {
-      const preAuthCookie = requestCookies['swan_csrf_pre'];
+      const preAuthCookie = requestCookies['__Host-swan_csrf_pre'];
       const csrfHeader = getHeader('x-swan-csrf');
       if (!preAuthCookie || !csrfHeader || preAuthCookie !== csrfHeader || !this.preAuthTokens.has(preAuthCookie)) {
         return errorResponse(403, 'request_not_allowed', 'Request not allowed.');
@@ -719,7 +719,7 @@ export class MockSwanBackend {
 
     // 5. POST /account/api/login/factor
     if (apiPath === '/account/api/login/factor' && method === 'POST') {
-      const preAuthCookie = requestCookies['swan_csrf_pre'];
+      const preAuthCookie = requestCookies['__Host-swan_csrf_pre'];
       const csrfHeader = getHeader('x-swan-csrf');
       if (!preAuthCookie || !csrfHeader || preAuthCookie !== csrfHeader || !this.preAuthTokens.has(preAuthCookie)) {
         return errorResponse(403, 'request_not_allowed', 'Request not allowed.');
@@ -759,7 +759,7 @@ export class MockSwanBackend {
     }
 
     // --- Authenticated Session Guard ---
-    const sessionCookie = requestCookies['__Secure-swan_management'];
+    const sessionCookie = requestCookies['__Host-swan_management'];
     const session = sessionCookie ? this.sessions.get(sessionCookie) : undefined;
     if (!session) {
       return errorResponse(401, 'authentication_required', 'Authentication required.');
@@ -817,7 +817,7 @@ export class MockSwanBackend {
     }
 
     // --- Authenticated Mutation CSRF Guard ---
-    const csrfCookie = requestCookies['swan_csrf'];
+    const csrfCookie = requestCookies['__Host-swan_csrf'];
     const csrfHeader = getHeader('x-swan-csrf');
     if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader || csrfCookie !== session.csrfToken) {
       return errorResponse(403, 'request_not_allowed', 'Request not allowed.');
@@ -853,8 +853,8 @@ export class MockSwanBackend {
         200,
         { accepted: true, message: 'Signed out' },
         [
-          `__Secure-swan_management=; Path=/account; Secure; HttpOnly; SameSite=Strict; Max-Age=0`,
-          `swan_csrf=; Path=/account; Secure; SameSite=Strict; Max-Age=0`
+          `__Host-swan_management=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0`,
+          `__Host-swan_csrf=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0`
         ]
       );
     }

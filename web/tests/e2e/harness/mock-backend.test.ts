@@ -54,12 +54,12 @@ describe('MockSwanBackend & TestEnv Harness', () => {
       });
     });
 
-    it('issues a fresh pre-auth CSRF token and sets swan_csrf_pre cookie', async () => {
+    it('issues a fresh pre-auth CSRF token and sets __Host-swan_csrf_pre cookie', async () => {
       const resp = await fetch('/account/api/bootstrap');
       expect(resp.status).toBe(200);
       const data = await resp.json();
       expect(data.csrf).toMatch(/^pre_/);
-      expect(backend.getCookie('swan_csrf_pre')).toBe(data.csrf);
+      expect(backend.getCookie('__Host-swan_csrf_pre')).toBe(data.csrf);
     });
   });
 
@@ -99,9 +99,9 @@ describe('MockSwanBackend & TestEnv Harness', () => {
       expect(data.csrf).toMatch(/^csrf_/);
       expect(data.snapshot.account.handle).toBe('alice.swan.place');
       expect(data.snapshot.sessions.length).toBeGreaterThan(0);
-      expect(backend.getCookie('__Secure-swan_management')).toMatch(/^sess_/);
-      expect(backend.getCookie('swan_csrf')).toBe(data.csrf);
-      expect(backend.getCookie('swan_csrf_pre')).toBeUndefined();
+      expect(backend.getCookie('__Host-swan_management')).toMatch(/^sess_/);
+      expect(backend.getCookie('__Host-swan_csrf')).toBe(data.csrf);
+      expect(backend.getCookie('__Host-swan_csrf_pre')).toBeUndefined();
     });
 
     it('enforces MFA challenge when user has enabled factors', async () => {
@@ -487,8 +487,8 @@ describe('MockSwanBackend & TestEnv Harness', () => {
       expect(claimBody.nonce).toBe(reserve.nonce);
 
       // Claim binding
-      backend.setCookie('__Secure-swan_management', session.sessionToken);
-      backend.setCookie('swan_csrf', session.csrfToken);
+      backend.setCookie('__Host-swan_management', session.sessionToken);
+      backend.setCookie('__Host-swan_csrf', session.csrfToken);
       const claimResp = await fetch('/account/api/identity/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Swan-CSRF': session.csrfToken },
