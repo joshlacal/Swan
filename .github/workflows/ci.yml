@@ -19,6 +19,9 @@ jobs:
     timeout-minutes: 60
     container:
       image: swift:6.1-jammy@sha256:12be34a341945adb64914405ed7b568fcb2d35edbd63a3755007e47dce59456e
+    defaults:
+      run:
+        shell: bash
     env:
       SWAN_LOCAL_INTEGRATION: "0"
       # Concurrent SQLite tests open up to 8 independent connections on one
