@@ -244,7 +244,10 @@ final class SpaceNotificationHTTPTests: XCTestCase, @unchecked Sendable {
                 configuration: SimpleSpaceConfiguration(
                     policy: .member(try MemberSpacePolicy(publicRead: true, publicWrite: true))
                 ),
-                authorization: .accountOAuthForTesting(subject: authorityDID, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: authorityDID,
+                    scopes: ["space:*?authority=*&skey=*&manage=create"]
+                )
             )
 
             let recoveryDatabases = try await accountsDir.notificationRecoveryDatabases()
@@ -679,7 +682,10 @@ private struct LocalAuthorityOutboxFixture {
             space: space,
             owner: account,
             configuration: SimpleSpaceConfiguration(policy: .personal),
-            authorization: .accountOAuthForTesting(subject: account, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: account,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            )
         )
     }
 
@@ -764,12 +770,18 @@ private struct NotificationRecoveryFixture {
             space: space,
             owner: authority,
             configuration: try SimpleSpaceConfiguration(readPolicy: .memberList, writePolicy: .memberList, appAccess: .open),
-            authorization: .accountOAuthForTesting(subject: authority, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: authority,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            )
         )
         _ = try await lifecycle.putMembers(
             space: space,
             members: [.init(did: writer, read: true, write: true)],
-            authorization: .accountOAuthForTesting(subject: authority, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: authority,
+                scopes: ["space:*?authority=*&skey=*&manage=update"]
+            )
         )
         let now = Date()
         try await database.putSpaceSyncRegistration(
@@ -903,7 +915,10 @@ private struct PreopenedRecoveryFixture {
                 space: space,
                 owner: authority,
                 configuration: try .init(readPolicy: .public, writePolicy: .public, appAccess: .open),
-                authorization: .accountOAuthForTesting(subject: authority, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: authority,
+                    scopes: ["space:*?authority=*&skey=*&manage=create"]
+                )
             )
             _ = try await database.appendOplogAndOutbox(
                 space: space,
@@ -1665,6 +1680,13 @@ extension SpaceNotificationHTTPTests {
             y: Data(raw[33 ..< 65]).base64URLEncodedString()
         )
         let now = Date()
+        let scopes: Set<String> = [
+            "atproto",
+            "space:*?authority=*&skey=*&action=read_self",
+            "space:*?authority=*&skey=*&manage=create",
+            "space:*?authority=*&skey=*&manage=update",
+            "space:*?authority=*&skey=*&manage=delete",
+        ]
         let session = try OAuthValidatedSession(
             issuer: publicURL.absoluteString,
             client: OAuthResolvedClientMetadata(
@@ -1673,13 +1695,13 @@ extension SpaceNotificationHTTPTests {
                     redirectURIs: [URL(string: "https://client.example/callback")!],
                     grantTypes: ["authorization_code", "refresh_token"],
                     responseTypes: ["code"],
-                    scopes: ["atproto"],
+                    scopes: scopes,
                     dpopBoundAccessTokens: true
                 ),
                 keySet: nil
             ),
             redirectURI: URL(string: "https://client.example/callback")!,
-            scopes: ["atproto"],
+            scopes: scopes,
             dpopProof: OAuthValidatedDPoPProof(
                 keyThumbprint: jwk.thumbprint(),
                 jwtID: "sender-revocation-\(UUID().uuidString)",

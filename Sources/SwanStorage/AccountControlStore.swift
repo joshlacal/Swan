@@ -1274,6 +1274,7 @@ public protocol AccountControlStore: Sendable {
         did: String,
         expectedVerifier: String,
         replacementVerifier: String,
+        preservingManagementSessionDigest: Data?,
         now: Date
     ) async throws -> AccountCredentialReplacement
     /// Atomically verifies that the account is still active and the verified
@@ -1455,6 +1456,23 @@ public extension AccountControlKeyRotationStore {
 }
 
 public extension AccountControlStore {
+    /// Replaces a credential while revoking all active sessions for the account
+    /// (OAuth token families, legacy sessions, and all management sessions).
+    func replaceCredential(
+        did: String,
+        expectedVerifier: String,
+        replacementVerifier: String,
+        now: Date
+    ) async throws -> AccountCredentialReplacement {
+        try await replaceCredential(
+            did: did,
+            expectedVerifier: expectedVerifier,
+            replacementVerifier: replacementVerifier,
+            preservingManagementSessionDigest: nil,
+            now: now
+        )
+    }
+
     /// Transitions without requesting public lifecycle emission. Stores that
     /// wire lifecycle emission may add the `emitting:` requirement; this
     /// overload preserves the legacy four-argument call shape.

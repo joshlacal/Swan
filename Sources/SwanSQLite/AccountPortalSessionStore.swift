@@ -194,6 +194,14 @@ extension SQLiteControlDatabase: ManagementSessionStore,
                     "UPDATE management_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_did = ? AND session_digest <> ?",
                     [.integer(current), .text(accountDID), exceptDigest.sqliteData!]
                 )
+                _ = try await connection.query(
+                    "UPDATE legacy_session_families SET revoked_at = COALESCE(revoked_at, ?) WHERE did = ?",
+                    [.integer(current), .text(accountDID)]
+                )
+                _ = try await connection.query(
+                    "DELETE FROM legacy_session_tokens WHERE family_id IN (SELECT family_id FROM legacy_session_families WHERE did = ?)",
+                    [.text(accountDID)]
+                )
             }
         }
     }

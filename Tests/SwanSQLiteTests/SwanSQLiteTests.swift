@@ -3928,7 +3928,10 @@ final class SwanSQLiteTests: XCTestCase {
             space: space,
             owner: did,
             configuration: try SimpleSpaceConfiguration(readPolicy: .memberList, writePolicy: .memberList),
-            authorization: .accountOAuthForTesting(subject: did, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: did,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            )
         )
         try await database.close()
 
@@ -3957,7 +3960,10 @@ final class SwanSQLiteTests: XCTestCase {
         await XCTAssertThrowsErrorAsync(
             try await reopened.simpleSpace(
                 space,
-                authorization: .accountOAuthForTesting(subject: did, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: did,
+                    scopes: ["space:*?authority=*&skey=*&action=read_self"]
+                )
             )
         ) { error in
             guard case .corruptDatabase = error as? SQLiteRepositoryError else {
@@ -3997,7 +4003,10 @@ final class SwanSQLiteTests: XCTestCase {
                 readManagingApp: "did:web:manager.example#space",
                 writePolicy: .memberList
             ),
-            authorization: .accountOAuthForTesting(subject: did, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: did,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            )
         )
         try await asymmDb1.close()
 
@@ -4020,7 +4029,10 @@ final class SwanSQLiteTests: XCTestCase {
         let reopenedAsymm1 = try await SQLiteAccountDatabase(dataDirectory: root, did: did)
         let asymmLookup1 = try await reopenedAsymm1.simpleSpace(
             asymmWriteSpace,
-            authorization: .accountOAuthForTesting(subject: did, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: did,
+                scopes: ["space:*?authority=*&skey=*&action=read_self"]
+            )
         )
         XCTAssertEqual(
             asymmLookup1?.space.configuration.policy,
@@ -4043,7 +4055,10 @@ final class SwanSQLiteTests: XCTestCase {
                 writePolicy: .managingApp,
                 writeManagingApp: "did:web:manager.example#space"
             ),
-            authorization: .accountOAuthForTesting(subject: did, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: did,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            )
         )
         try await asymmDb2.close()
 
@@ -4066,7 +4081,10 @@ final class SwanSQLiteTests: XCTestCase {
         let reopenedAsymm2 = try await SQLiteAccountDatabase(dataDirectory: root, did: did)
         let asymmLookup2 = try await reopenedAsymm2.simpleSpace(
             asymmReadSpace,
-            authorization: .accountOAuthForTesting(subject: did, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: did,
+                scopes: ["space:*?authority=*&skey=*&action=read_self"]
+            )
         )
         XCTAssertEqual(
             asymmLookup2?.space.configuration.policy,
@@ -4089,7 +4107,12 @@ final class SwanSQLiteTests: XCTestCase {
         let authority = DurableSimpleSpaceAuthority(lifecycleDatabase: database)
         let authorization: AuthorizationContext = .accountOAuthForTesting(
             subject: owner,
-            scopes: ["atproto"]
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
         )
         _ = try await authority.create(
             space: space,
@@ -4169,7 +4192,12 @@ final class SwanSQLiteTests: XCTestCase {
         try await withClosedAccountDatabase(migrated) { database in
             let authorization: AuthorizationContext = .accountOAuthForTesting(
                 subject: fixture.author,
-                scopes: ["atproto"]
+                scopes: [
+                    "space:*?authority=*&skey=*&action=read_self",
+                    "space:*?authority=*&skey=*&manage=create",
+                    "space:*?authority=*&skey=*&manage=update",
+                    "space:*?authority=*&skey=*&manage=delete",
+                ]
             )
             let authority = DurableSimpleSpaceAuthority(lifecycleDatabase: database)
             // October 29 migration v29: both sides named the same managing
@@ -4238,7 +4266,12 @@ final class SwanSQLiteTests: XCTestCase {
 
         let authorization: AuthorizationContext = .accountOAuthForTesting(
             subject: fixture.author,
-            scopes: ["atproto"]
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
         )
         try await withClosedAccountDatabases(first, second) { first, second in
             for database in [first, second] {
@@ -4290,7 +4323,15 @@ final class SwanSQLiteTests: XCTestCase {
         defer { Task { try? await database.close(); try? FileManager.default.removeItem(at: fixture.root) } }
 
         let space = try SpaceURI(authority: fixture.author, spaceType: "app.bsky.feed.post", skey: "asymm-db")
-        let authorization: AuthorizationContext = .accountOAuthForTesting(subject: fixture.author, scopes: ["atproto"])
+        let authorization: AuthorizationContext = .accountOAuthForTesting(
+            subject: fixture.author,
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
+        )
 
         // 1. Create space with readPolicy: memberList, writePolicy: public
         _ = try await database.createSimpleSpace(
@@ -4610,7 +4651,10 @@ final class SwanSQLiteTests: XCTestCase {
                 writePolicy: .memberList,
                 appAccess: .open
             ),
-            authorization: .accountOAuthForTesting(subject: fixture.author, scopes: ["atproto"]),
+            authorization: .accountOAuthForTesting(
+                subject: fixture.author,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            ),
             now: now
         )
 
@@ -4618,7 +4662,10 @@ final class SwanSQLiteTests: XCTestCase {
         _ = try await database.putSimpleSpaceMembers(
             space: space,
             members: [.init(did: memberAlice, read: true, write: true)],
-            authorization: .accountOAuthForTesting(subject: fixture.author, scopes: ["atproto"]),
+            authorization: .accountOAuthForTesting(
+                subject: fixture.author,
+                scopes: ["space:*?authority=*&skey=*&manage=update"]
+            ),
             now: now.addingTimeInterval(1)
         )
 
@@ -4637,7 +4684,10 @@ final class SwanSQLiteTests: XCTestCase {
                 space: space,
                 limit: 100,
                 cursor: nil,
-                authorization: .accountOAuthForTesting(subject: fixture.author, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: fixture.author,
+                    scopes: ["space:*?authority=*&skey=*&action=read_self"]
+                )
             )
         }
 
@@ -4649,7 +4699,10 @@ final class SwanSQLiteTests: XCTestCase {
         _ = try await database.putSimpleSpaceMembers(
             space: space,
             members: [.init(did: memberBob, read: true, write: true)],
-            authorization: .accountOAuthForTesting(subject: fixture.author, scopes: ["atproto"]),
+            authorization: .accountOAuthForTesting(
+                subject: fixture.author,
+                scopes: ["space:*?authority=*&skey=*&manage=update"]
+            ),
             now: now.addingTimeInterval(2)
         )
 
@@ -4665,7 +4718,10 @@ final class SwanSQLiteTests: XCTestCase {
             space: space,
             limit: 100,
             cursor: nil,
-            authorization: .accountOAuthForTesting(subject: fixture.author, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: fixture.author,
+                scopes: ["space:*?authority=*&skey=*&action=read_self"]
+            )
         )
         XCTAssertEqual(Set(updatedPage.members.map(\.did)), Set([fixture.author, memberAlice, memberBob]))
     }
@@ -4758,7 +4814,10 @@ final class SwanSQLiteTests: XCTestCase {
                 writePolicy: .memberList,
                 appAccess: .open
             ),
-            authorization: .accountOAuthForTesting(subject: fixture.author, scopes: ["atproto"]),
+            authorization: .accountOAuthForTesting(
+                subject: fixture.author,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            ),
             now: Date(timeIntervalSince1970: 1_750_000_000)
         )
 

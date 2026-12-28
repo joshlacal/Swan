@@ -518,7 +518,10 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
             let authority = DurableSimpleSpaceAuthority(lifecycleDatabase: database)
             _ = try await authority.delete(
                 space: fixture.space,
-                authorization: .accountOAuthForTesting(subject: fixture.authority, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: fixture.authority,
+                    scopes: ["space:*?authority=*&skey=*&manage=delete"]
+                )
             )
             do {
                 _ = try await database.spaceWriters(
@@ -536,12 +539,18 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
                 space: fixture.space,
                 owner: fixture.authority,
                 configuration: try SimpleSpaceConfiguration(readPolicy: .memberList, writePolicy: .memberList, appAccess: .open),
-                authorization: .accountOAuthForTesting(subject: fixture.authority, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: fixture.authority,
+                    scopes: ["space:*?authority=*&skey=*&manage=create"]
+                )
             )
             _ = try await authority.putMembers(
                 space: fixture.space,
                 members: [.init(did: fixture.writer, read: true, write: true)],
-                authorization: .accountOAuthForTesting(subject: fixture.authority, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: fixture.authority,
+                    scopes: ["space:*?authority=*&skey=*&manage=update"]
+                )
             )
 
             let writeNotification2 = fixture.writeNotification(
@@ -673,7 +682,15 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
         XCTAssertEqual(writersBeforeDelete.first?.column("wire_revision")?.string, rev1.toString())
 
         // Delete the space
-        let authContext = AuthorizationContext.accountOAuthForTesting(subject: fixture.authority, scopes: ["atproto"])
+        let authContext = AuthorizationContext.accountOAuthForTesting(
+            subject: fixture.authority,
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
+        )
         _ = try await database.deleteSimpleSpace(space: fixture.space, authorization: authContext)
         let queuedDeletion = try await database.pendingSpaceSyncNotifications()
         XCTAssertEqual(queuedDeletion.map(\.kind), [.spaceDeleted])
@@ -775,7 +792,7 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
             writer: fixture.writer,
             authorization: .accountOAuthForTesting(
                 subject: fixture.authority,
-                scopes: ["atproto"]
+                scopes: ["space:*?authority=*&skey=*&manage=update"]
             )
         )
 
@@ -800,7 +817,12 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
         let authority = DurableSimpleSpaceAuthority(lifecycleDatabase: database)
         let authorization = AuthorizationContext.accountOAuthForTesting(
             subject: fixture.authority,
-            scopes: ["atproto"]
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
         )
         let now = Date()
         try await database.putSpaceSyncRegistration(.init(
@@ -1028,7 +1050,7 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
             space: fixture.space,
             authorization: .accountOAuthForTesting(
                 subject: fixture.authority,
-                scopes: ["atproto"]
+                scopes: ["space:*?authority=*&skey=*&manage=delete"]
             ),
             now: now
         )
@@ -1233,7 +1255,13 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
         let database = try await fixture.open()
         defer { Task { try? await database.close() } }
         let owner = AuthorizationContext.accountOAuthForTesting(
-            subject: fixture.authority, scopes: ["atproto"]
+            subject: fixture.authority,
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
         )
         let mailbox = try SpaceURI(
             authority: fixture.authority,
@@ -1291,7 +1319,13 @@ final class SpaceNotificationSQLiteTests: XCTestCase {
         let database = try await fixture.open()
         defer { Task { try? await database.close() } }
         let owner = AuthorizationContext.accountOAuthForTesting(
-            subject: fixture.authority, scopes: ["atproto"]
+            subject: fixture.authority,
+            scopes: [
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
         )
         let late = try SpaceURI(
             authority: fixture.authority, spaceType: "app.bsky.bookmarks", skey: "created-late"
@@ -1353,12 +1387,18 @@ private struct NotificationFixture {
             space: space,
             owner: self.authority,
             configuration: try SimpleSpaceConfiguration(readPolicy: .memberList, writePolicy: .memberList, appAccess: .open),
-            authorization: .accountOAuthForTesting(subject: self.authority, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: self.authority,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            )
         )
         _ = try await authority.putMembers(
             space: space,
             members: [.init(did: writer, read: true, write: true)],
-            authorization: .accountOAuthForTesting(subject: self.authority, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: self.authority,
+                scopes: ["space:*?authority=*&skey=*&manage=update"]
+            )
         )
     }
 
@@ -1368,12 +1408,18 @@ private struct NotificationFixture {
             space: secondarySpace,
             owner: self.authority,
             configuration: try SimpleSpaceConfiguration(readPolicy: .memberList, writePolicy: .memberList, appAccess: .open),
-            authorization: .accountOAuthForTesting(subject: self.authority, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: self.authority,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            )
         )
         _ = try await authority.putMembers(
             space: secondarySpace,
             members: [.init(did: writer, read: true, write: true)],
-            authorization: .accountOAuthForTesting(subject: self.authority, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: self.authority,
+                scopes: ["space:*?authority=*&skey=*&manage=update"]
+            )
         )
     }
 

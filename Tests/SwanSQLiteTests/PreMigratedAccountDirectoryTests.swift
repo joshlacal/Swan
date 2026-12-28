@@ -45,7 +45,10 @@ final class PreMigratedAccountDirectoryTests: XCTestCase {
         )
         let loaded = try await directory.space(
             space,
-            authorization: .accountOAuthForTesting(subject: alice, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: alice,
+                scopes: ["space:*?authority=*&skey=*&action=read_self"]
+            )
         )
         let description = try XCTUnwrap(loaded)
         XCTAssertEqual(description.space, space)
@@ -168,12 +171,18 @@ final class PreMigratedAccountDirectoryTests: XCTestCase {
 
         let unknownResult = try await directory.space(
             unknownSpace,
-            authorization: .accountOAuthForTesting(subject: unknown, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: unknown,
+                scopes: ["space:*?authority=*&skey=*&action=read_self"]
+            )
         )
         XCTAssertNil(unknownResult)
         let inactiveForeignResult = try await directory.space(
             bobSpace,
-            authorization: .accountOAuthForTesting(subject: bob, scopes: ["atproto"])
+            authorization: .accountOAuthForTesting(
+                subject: bob,
+                scopes: ["space:*?authority=*&skey=*&action=read_self"]
+            )
         )
         XCTAssertNil(inactiveForeignResult)
         assertNoAccountDatabase(root: root, did: bob)
@@ -188,7 +197,10 @@ final class PreMigratedAccountDirectoryTests: XCTestCase {
         await XCTAssertSwanUnavailableAsync(
             try await directory.space(
                 bobSpace,
-                authorization: .accountOAuthForTesting(subject: bob, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: bob,
+                    scopes: ["space:*?authority=*&skey=*&action=read_self"]
+                )
             )
         )
         assertNoAccountDatabase(root: root, did: bob)
@@ -211,7 +223,7 @@ final class PreMigratedAccountDirectoryTests: XCTestCase {
         )
         let authorization: AuthorizationContext = .accountOAuthForTesting(
             subject: alice,
-            scopes: ["atproto"]
+            scopes: ["space:*?authority=*&skey=*&action=read_self"]
         )
         let initiallyVisible = try await directory.space(space, authorization: authorization)
         XCTAssertNotNil(initiallyVisible)
@@ -277,7 +289,10 @@ final class PreMigratedAccountDirectoryTests: XCTestCase {
         await XCTAssertSwanUnavailableAsync(
             try await directory.space(
                 space,
-                authorization: .accountOAuthForTesting(subject: alice, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: alice,
+                    scopes: ["space:*?authority=*&skey=*&action=read_self"]
+                )
             )
         )
         // The existing preopened connection may retain its original WAL/SHM
@@ -305,6 +320,12 @@ final class PreMigratedAccountDirectoryTests: XCTestCase {
             try await directory.space(
                 space,
                 authorization: .accountOAuthForTesting(subject: bob, scopes: ["atproto"])
+            )
+        )
+        await XCTAssertSwanUnauthorizedAsync(
+            try await directory.space(
+                space,
+                authorization: .accountOAuthForTesting(subject: alice, scopes: ["atproto"])
             )
         )
         // The live space.getSpace contract gates the owner's OAuth on a
@@ -351,7 +372,10 @@ final class PreMigratedAccountDirectoryTests: XCTestCase {
         await XCTAssertSwanUnavailableAsync(
             try await reopened.space(
                 space,
-                authorization: .accountOAuthForTesting(subject: alice, scopes: ["atproto"])
+                authorization: .accountOAuthForTesting(
+                    subject: alice,
+                    scopes: ["space:*?authority=*&skey=*&action=read_self"]
+                )
             )
         )
         try await reopened.close()
@@ -390,7 +414,7 @@ final class PreMigratedAccountDirectoryTests: XCTestCase {
                 space,
                 authorization: .accountOAuthForTesting(
                     subject: alice,
-                    scopes: ["atproto"]
+                    scopes: ["space:*?authority=*&skey=*&action=read_self"]
                 )
             )
         )
@@ -455,7 +479,10 @@ private extension PreMigratedAccountDirectoryTests {
             space: space,
             owner: did,
             configuration: try SimpleSpaceConfiguration(readPolicy: .memberList, writePolicy: .memberList, appAccess: .open),
-            authorization: .accountOAuthForTesting(subject: did, scopes: ["atproto"]),
+            authorization: .accountOAuthForTesting(
+                subject: did,
+                scopes: ["space:*?authority=*&skey=*&manage=create"]
+            ),
             now: Date(timeIntervalSince1970: 1_750_000_000)
         )
         try await database.close()

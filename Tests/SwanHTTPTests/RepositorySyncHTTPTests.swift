@@ -1689,6 +1689,7 @@ private struct Fixture: Sendable {
                 subject: RepositorySyncHTTPTests.alice,
                 scopes: [
                     "atproto",
+                    "\(scopeBase)&manage=create",
                     "\(scopeBase)&action=create&collection=app.bsky.feed.post",
                     "\(scopeBase)&action=update&collection=app.bsky.feed.post",
                     "\(scopeBase)&action=delete&collection=app.bsky.feed.post",

@@ -1596,12 +1596,14 @@ private struct FinalizationGatedAccountControlStore: AccountControlStore {
         did: String,
         expectedVerifier: String,
         replacementVerifier: String,
+        preservingManagementSessionDigest: Data?,
         now: Date
     ) async throws -> AccountCredentialReplacement {
         try await base.replaceCredential(
             did: did,
             expectedVerifier: expectedVerifier,
             replacementVerifier: replacementVerifier,
+            preservingManagementSessionDigest: preservingManagementSessionDigest,
             now: now
         )
     }

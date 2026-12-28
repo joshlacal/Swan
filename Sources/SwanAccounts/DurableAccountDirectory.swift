@@ -859,6 +859,7 @@ public actor DurableAccountDirectory {
         did: String,
         currentPassword: String,
         newPassword: String,
+        preservingManagementSessionDigest: Data? = nil,
         now: Date = Date()
     ) async throws -> PasswordChangeOutcome {
         guard (8 ... 256).contains(newPassword.utf8.count) else { return .invalidPassword }
@@ -879,6 +880,7 @@ public actor DurableAccountDirectory {
             did: did,
             expectedVerifier: credential.verifier,
             replacementVerifier: replacement,
+            preservingManagementSessionDigest: preservingManagementSessionDigest,
             now: now
         ) {
         case .replaced: return .changed

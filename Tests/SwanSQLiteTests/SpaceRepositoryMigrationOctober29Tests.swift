@@ -22,7 +22,12 @@ final class SpaceRepositoryMigrationOctober29Tests: XCTestCase {
     private var newHost: URL!
     private let owner = AuthorizationContext.accountOAuthForTesting(
         subject: SpaceRepositoryMigrationOctober29Tests.alice,
-        scopes: ["atproto"]
+        scopes: [
+            "space:*?authority=*&skey=*&action=read_self",
+            "space:*?authority=*&skey=*&manage=create",
+            "space:*?authority=*&skey=*&manage=update",
+            "space:*?authority=*&skey=*&manage=delete",
+        ]
     )
 
     override func setUpWithError() throws {
@@ -416,6 +421,15 @@ final class SpaceRepositoryMigrationOctober29Tests: XCTestCase {
                     ]
                 )
             }
+            let bareAtproto = AuthorizationContext.accountOAuthForTesting(
+                subject: Self.alice,
+                scopes: ["atproto"]
+            )
+            do {
+                _ = try await database.exportSpaceMeta(space: space, authorization: bareAtproto)
+                XCTFail("exportSpaceMeta must reject bare atproto tokens")
+            } catch SwanError.unauthorized {}
+
             let readOnly = AuthorizationContext.accountOAuthForTesting(
                 subject: Self.alice,
                 scopes: ["space:app.bsky.bookmarks?authority=\(Self.alice)&skey=mine&action=read_self"]

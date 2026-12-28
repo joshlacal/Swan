@@ -779,7 +779,10 @@ private struct Fixture: Sendable {
         )
         let authorization: AuthorizationContext = .accountOAuthForTesting(
             subject: authority,
-            scopes: ["atproto"]
+            scopes: [
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+            ]
         )
         let database = try await activeDatabase()
         do {

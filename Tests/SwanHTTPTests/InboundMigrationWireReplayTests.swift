@@ -748,7 +748,15 @@ final class InboundMigrationWireReplayTests: XCTestCase, @unchecked Sendable {
         do {
             let ownerAuth = AuthorizationContext.accountOAuth(
                 subject: ownerDID,
-                permissions: SwanScopePermissions(rawScopes: ["atproto"], subject: ownerDID)
+                permissions: SwanScopePermissions(
+                    rawScopes: [
+                        "space:*?authority=*&skey=*&action=read_self",
+                        "space:*?authority=*&skey=*&manage=create",
+                        "space:*?authority=*&skey=*&manage=update",
+                        "space:*?authority=*&skey=*&manage=delete",
+                    ],
+                    subject: ownerDID
+                )
             )
             let policy = SpacePolicy.member(try MemberSpacePolicy(publishPolicy: true))
             _ = try await oldDB.createSimpleSpace(

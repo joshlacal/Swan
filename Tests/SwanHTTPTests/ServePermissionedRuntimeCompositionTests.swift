@@ -1844,9 +1844,14 @@ private struct Fixture {
                     skey: "semantic-lifecycle"
                 )
                 let base = "space:\(space.spaceType)?authority=\(space.authority)&skey=\(space.skey)"
+                let lifecycleBase = "space:\(lifecycle.spaceType)?authority=\(lifecycle.authority)&skey=\(lifecycle.skey)"
                 let scopes: Set<String> = [
                     "atproto",
                     "space:*?authority=*&skey=*&action=read",
+                    "\(base)&manage=create",
+                    "\(lifecycleBase)&manage=create",
+                    "\(lifecycleBase)&manage=update",
+                    "\(lifecycleBase)&manage=delete",
                     "\(base)&action=read",
                     "\(base)&action=create&collection=app.bsky.feed.post",
                     "\(base)&action=update&collection=app.bsky.feed.post",

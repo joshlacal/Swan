@@ -2546,9 +2546,13 @@ extension SQLiteControlDatabase {
         did: String,
         expectedVerifier: String,
         replacementVerifier: String,
+        preservingManagementSessionDigest: Data?,
         now: Date
     ) async throws -> AccountCredentialReplacement {
-        guard AccountControlIdentifiers.isDID(did), validVerifier(expectedVerifier), validVerifier(replacementVerifier) else {
+        guard AccountControlIdentifiers.isDID(did),
+              validVerifier(expectedVerifier),
+              validVerifier(replacementVerifier),
+              preservingManagementSessionDigest.map({ $0.count == 32 }) ?? true else {
             throw AccountControlStoreError.invalidInput
         }
         let timestamp = try controlTimestamp(now)
@@ -2591,6 +2595,11 @@ extension SQLiteControlDatabase {
                       revision > 0 else {
                     throw AccountControlStoreError.malformedRecord
                 }
+                try await revokeAllAccountSessionsLocked(
+                    did: did,
+                    preservingManagementSessionDigest: preservingManagementSessionDigest,
+                    timestamp: timestamp
+                )
                 return .replaced
             }
         }
@@ -2825,7 +2834,11 @@ extension SQLiteControlDatabase {
         }
     }
 
-    private func revokeAllAccountSessionsLocked(did: String, timestamp: Int) async throws {
+    private func revokeAllAccountSessionsLocked(
+        did: String,
+        preservingManagementSessionDigest: Data? = nil,
+        timestamp: Int
+    ) async throws {
         _ = try await connection.query(
             "UPDATE oauth_control_token_families SET revoked_at = COALESCE(revoked_at, ?) WHERE subject = ?",
             [.integer(timestamp), .text(did)]
@@ -2838,10 +2851,17 @@ extension SQLiteControlDatabase {
             "DELETE FROM legacy_session_tokens WHERE family_id IN (SELECT family_id FROM legacy_session_families WHERE did = ?)",
             [.text(did)]
         )
-        _ = try await connection.query(
-            "UPDATE management_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_did = ?",
-            [.integer(timestamp), .text(did)]
-        )
+        if let preservingManagementSessionDigest {
+            _ = try await connection.query(
+                "UPDATE management_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_did = ? AND session_digest <> ?",
+                [.integer(timestamp), .text(did), preservingManagementSessionDigest.sqliteData!]
+            )
+        } else {
+            _ = try await connection.query(
+                "UPDATE management_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_did = ?",
+                [.integer(timestamp), .text(did)]
+            )
+        }
     }
 
     /// Maps an account control status to its public firehose representation.
