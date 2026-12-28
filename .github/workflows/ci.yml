@@ -21,6 +21,10 @@ jobs:
       image: swift:6.1-jammy@sha256:12be34a341945adb64914405ed7b568fcb2d35edbd63a3755007e47dce59456e
     env:
       SWAN_LOCAL_INTEGRATION: "0"
+      # Concurrent SQLite tests open up to 8 independent connections on one
+      # database file; size SQLiteNIO's shared blocking thread pool above 8 so
+      # 4-vCPU runners do not starve active commits behind PRAGMA busy_timeout.
+      NIO_SINGLETON_BLOCKING_POOL_THREAD_COUNT: "16"
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
