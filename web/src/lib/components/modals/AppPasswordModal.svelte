@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
   import Modal from '$lib/components/ui/Modal.svelte';
   import CopyButton from '$lib/components/ui/CopyButton.svelte';
   import { api } from '$lib/api';
@@ -14,7 +15,7 @@
   let { isOpen = true, onClose }: Props = $props();
 
   let name = $state('');
-  let selectedScopes = $state<Set<string>>(new Set(['atproto']));
+  const selectedScopes = new SvelteSet<string>(['atproto']);
   let submitting = $state(false);
   let error = $state<string | null>(null);
   let createdPassword = $state<string | null>(null);
@@ -40,13 +41,11 @@
 
   function toggleScope(scope: string) {
     if (scope === 'atproto') return; // Base scope is required
-    const next = new Set(selectedScopes);
-    if (next.has(scope)) {
-      next.delete(scope);
+    if (selectedScopes.has(scope)) {
+      selectedScopes.delete(scope);
     } else {
-      next.add(scope);
+      selectedScopes.add(scope);
     }
-    selectedScopes = next;
   }
 
   async function handleSubmit(e: SubmitEvent) {
@@ -77,8 +76,8 @@
       } else {
         error = 'Server did not return a generated password.';
       }
-    } catch (err: any) {
-      error = err.message || 'Failed to create app password.';
+    } catch (err: unknown) {
+      error = (err as { message?: string })?.message || 'Failed to create app password.';
     } finally {
       submitting = false;
     }
@@ -86,7 +85,8 @@
 
   function handleFinish() {
     name = '';
-    selectedScopes = new Set(['atproto']);
+    selectedScopes.clear();
+    selectedScopes.add('atproto');
     createdPassword = null;
     error = null;
     if (onClose) onClose();
@@ -159,7 +159,7 @@
       <fieldset class="fieldset gap-2">
         <legend class="fieldset-legend text-xs font-semibold uppercase tracking-wider text-base-content/70">Access permissions</legend>
         <div class="flex flex-col gap-2">
-          {#each APP_PASSWORD_SCOPES as scope}
+          {#each APP_PASSWORD_SCOPES as scope (scope)}
             <label
               class="flex items-start gap-3 p-3 rounded-box border border-base-300 bg-base-100 cursor-pointer hover:bg-base-200/50 transition-colors {scope === 'atproto' ? 'opacity-70 cursor-not-allowed bg-base-200/40' : ''}"
             >

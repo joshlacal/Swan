@@ -881,6 +881,11 @@ public struct SwanHTTPServer: Sendable {
         // to nothing. Registering it first also covers the not-found responder
         // (`Router.swift:70`), which is the exact path a preflight takes when
         // a path matches but the method has no responder.
+        router.add(
+            middleware: SwanSecurityHeadersMiddleware<SwanHTTPRequestContext>(
+                publicURL: configuration.publicURL
+            )
+        )
         router.add(middleware: SwanCORSMiddleware<SwanHTTPRequestContext>())
         if accountResourceAuthorizer != nil {
             router.add(

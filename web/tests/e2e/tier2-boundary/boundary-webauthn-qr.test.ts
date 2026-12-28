@@ -4,11 +4,9 @@ import {
   extractAuthDataFromAttestationObject,
   formatWebAuthnError,
   isPlatformAuthenticatorAvailable,
-  isWebAuthnSupported,
   performPasskeyAssertion,
   performPasskeyRegistration,
   uint8ArrayToBase64URL,
-  utf8ToUint8Array
 } from '../../../src/lib/webauthn';
 import {
   generateOtpauthUri,
@@ -17,13 +15,9 @@ import {
   generateQrSvgPath
 } from '../../../src/lib/qrcode';
 import {
-  base64URLToBuffer,
   bufferToBase64URL,
-  createMockPublicKeyCredential,
   mockWebAuthnCreate,
-  mockWebAuthnError,
   mockWebAuthnGet,
-  restoreWebAuthnMock,
   setupTestEnv,
   teardownTestEnv
 } from '../harness/test-env';

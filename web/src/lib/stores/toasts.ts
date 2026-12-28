@@ -1,5 +1,5 @@
 import { writable } from 'svelte/store';
-import type { ToastItem, ToastType } from '../types';
+import type { ToastType } from '../types';
 
 export type { ToastItem, ToastType } from '../types';
 

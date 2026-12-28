@@ -6,6 +6,7 @@ cd "$root"
 
 override_names=(
   SWAN_INTEROP_COMPOSE_FILE
+  SWAN_INTEROP_DOCKERFILE
   SWAN_INTEROP_NOTIFICATION_CONFIG_FILE
   SWAN_INTEROP_NOTIFICATION_RESTART_SCENARIO
   SWAN_INTEROP_REFERENCE_PDS_DOCKERFILE
@@ -35,6 +36,7 @@ for override_name in "${override_names[@]}"; do
 done
 
 compose_file="${SWAN_INTEROP_COMPOSE_FILE:-docker-compose.yml}"
+dockerfile="${SWAN_INTEROP_DOCKERFILE:-Dockerfile}"
 notification_config_file="${SWAN_INTEROP_NOTIFICATION_CONFIG_FILE:-interop/notification-config.json}"
 notification_restart_scenario="${SWAN_INTEROP_NOTIFICATION_RESTART_SCENARIO:-Scripts/run-notification-restart-acceptance.sh}"
 reference_pds_dockerfile="${SWAN_INTEROP_REFERENCE_PDS_DOCKERFILE:-interop/Dockerfile.reference-pds}"
@@ -71,6 +73,7 @@ relay_acceptance_validator="${SWAN_INTEROP_REFERENCE_RELAY_ACCEPTANCE_VALIDATOR:
 
 for required_file in \
   "$compose_file" \
+  "$dockerfile" \
   "$notification_config_file" \
   "$notification_restart_scenario" \
   "$reference_pds_dockerfile" \
@@ -806,6 +809,7 @@ fi
 
 # A root-only copier handles host/container UID mismatch. It never invokes the
 # Swan executable, has no network, and produces least-privilege named volumes.
+require_contains "$secrets_init_block" 'target: interop-runtime' "secret preparation must use the lab-only interop-runtime stage"
 require_contains "$secrets_init_block" 'user: root' "secret preparation must run as root"
 require_contains "$secrets_init_block" 'entrypoint: ["/usr/local/bin/swan-interop-prepare-secrets"]' "secret preparation wrapper is missing"
 require_contains "$secrets_init_block" ':/external-secrets:ro' "external secrets must be mounted read-only"
@@ -824,6 +828,7 @@ require_contains "$data_init_block" 'install -d -o swan -g swan -m 0700 /var/lib
 reject_contains "$data_init_block" 'entrypoint: ["/usr/local/bin/swan"]' "root data preparation must not run Swan"
 reject_contains "$data_init_block" 'privileged:' "data preparation must not be privileged"
 
+require_contains "$bootstrap_block" 'target: interop-runtime' "bootstrap must use the lab-only interop-runtime stage"
 require_contains "$bootstrap_block" 'user: swan' "bootstrap must run as swan"
 require_contains "$bootstrap_block" 'entrypoint: ["/usr/local/bin/swan-interop-bootstrap"]' "bootstrap wrapper is missing"
 require_contains "$bootstrap_block" 'swan-bootstrap-secrets:/run/secrets/swan-bootstrap:ro' "bootstrap secrets must be read-only"
@@ -839,6 +844,8 @@ reject_contains "$bootstrap_block" '${SWAN_INTEROP_SECRETS_DIR' "bootstrap must 
 require_contains "$swan_block" 'user: swan' "Swan runtime must explicitly run as swan"
 require_contains "$swan_block" 'read_only: true' "Swan runtime root filesystem must be read-only"
 require_contains "$swan_block" '/tmp:size=16m,mode=1777' "Swan runtime must have only a bounded writable temporary filesystem"
+require_contains "$swan_block" $'cap_drop:\n      - ALL' "Swan runtime must drop all capabilities"
+require_contains "$swan_block" $'security_opt:\n      - no-new-privileges:true' "Swan runtime must disable new privileges"
 reject_contains "$swan_block" 'user: root' "Swan runtime must not run as root"
 reject_contains "$swan_block" 'privileged:' "Swan runtime must not be privileged"
 reject_contains "$swan_block" 'cap_add:' "Swan runtime must not add capabilities"
@@ -952,6 +959,7 @@ if [[ "$published_port_count" -ne 1 ]]; then
   echo "Caddy must be the only service with a published host port" >&2
   exit 1
 fi
+require_contains "$ca_ready_block" 'target: interop-runtime' "CA trust preparation must use the lab-only interop-runtime stage"
 require_contains "$ca_ready_block" 'user: root' "CA trust preparation ownership is missing"
 require_contains "$ca_ready_block" 'entrypoint: ["/usr/local/bin/swan-interop-caddy-trust"]' "CA trust preparation wrapper is missing"
 require_contains "$ca_ready_block" 'caddy-data:/caddy-data:ro' "CA source must be read-only"
@@ -1029,52 +1037,118 @@ if proxy != {
     raise SystemExit("Toxiproxy reference-pds proxy is not the pinned topology")
 PY
 
-rg -qx 'FROM swift:6\.1-jammy@sha256:12be34a341945adb64914405ed7b568fcb2d35edbd63a3755007e47dce59456e AS build' Dockerfile
-rg -q 'libsodium-dev pkg-config' Dockerfile
-# The runtime keeps the Swift 6.1 standard-library surface alongside the
-# release executable. A minimal Ubuntu runtime would omit those libraries and
-# fail only after the container passes image build.
-rg -qx 'FROM swift:6\.1-jammy@sha256:12be34a341945adb64914405ed7b568fcb2d35edbd63a3755007e47dce59456e AS runtime' Dockerfile
-rg -q 'libsodium23' Dockerfile
-# The laboratory notification configuration lives in a stage of its own and the
-# default (last) stage is the clean runtime, so `docker build` with no
-# `--target` cannot produce an image carrying a `laboratory: true` PLC policy.
-rg -qx 'FROM runtime AS interop-notification-config' Dockerfile
-rg -qx 'FROM runtime' Dockerfile
-if [[ "$(rg -c '^COPY Swan/interop/notification-config\.json ' Dockerfile || true)" != "1" ]]; then
+rg -qx 'FROM swift:6\.1-jammy@sha256:12be34a341945adb64914405ed7b568fcb2d35edbd63a3755007e47dce59456e AS build' "$dockerfile"
+rg -q 'libsodium-dev pkg-config' "$dockerfile"
+# The runtime keeps the Swift 6.1 slim runtime libraries alongside the release
+# executable without shipping the full Swift compiler/SDK toolchain.
+if ! rg -qx 'FROM swift:6\.1-jammy-slim@sha256:9550779cb221a096c1a8a865739c41c0e10c4bba9ab14c4ec0b1cf2da6efdbb2 AS runtime' "$dockerfile"; then
+  echo "Swan runtime stage must use the pinned swift:6.1-jammy-slim image" >&2
+  exit 1
+fi
+rg -q 'libsodium23' "$dockerfile"
+# The laboratory notification configuration and lab/interop scripts live in
+# dedicated stages of their own, and the default (last) stage is the clean
+# runtime, so `docker build` with no `--target` cannot produce an image
+# carrying a `laboratory: true` PLC policy or lab helper scripts.
+rg -qx 'FROM runtime AS interop-notification-config' "$dockerfile"
+rg -qx 'FROM runtime AS interop-runtime' "$dockerfile"
+rg -qx 'FROM runtime' "$dockerfile"
+if [[ "$(rg -c '^COPY Swan/interop/notification-config\.json ' "$dockerfile" || true)" != "1" ]]; then
   echo "the lab notification configuration must be copied exactly once, into its own stage" >&2
   exit 1
 fi
-python3 - Dockerfile <<'PY'
+python3 - "$dockerfile" <<'PY'
 import pathlib
 import sys
 
-lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
-stage = None
-for line in lines:
-    stripped = line.strip()
-    if stripped.startswith("FROM "):
-        stage = stripped.split(" AS ")[-1] if " AS " in stripped else "<default>"
+raw_lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+logical_lines = []
+buffer = ""
+for raw in raw_lines:
+    stripped = raw.strip()
+    if not buffer and (not stripped or stripped.startswith("#")):
         continue
-    if "notification-config.json" in stripped and not stripped.startswith("#"):
+    if stripped.endswith("\\"):
+        buffer += stripped[:-1] + " "
+    else:
+        logical_lines.append((buffer + stripped).strip())
+        buffer = ""
+if buffer:
+    logical_lines.append(buffer.strip())
+
+lab_script_tokens = (
+    "bootstrap-local-space.sh",
+    "prepare-interop-secrets.sh",
+    "prepare-caddy-trust.sh",
+    "validate-live-interop-artifact.py",
+    "project-corruption-recovery-witness.py",
+    "swan-interop-bootstrap",
+    "swan-interop-prepare-secrets",
+    "swan-interop-caddy-trust",
+    "swan-validate-live-interop-artifact",
+    "swan-project-corruption-recovery-witness",
+)
+required_lab_copies = {
+    "COPY Swan/interop/bootstrap-local-space.sh /usr/local/bin/swan-interop-bootstrap",
+    "COPY Swan/interop/prepare-interop-secrets.sh /usr/local/bin/swan-interop-prepare-secrets",
+    "COPY Swan/interop/prepare-caddy-trust.sh /usr/local/bin/swan-interop-caddy-trust",
+    "COPY Swan/Scripts/validate-live-interop-artifact.py /usr/local/bin/swan-validate-live-interop-artifact",
+    "COPY Swan/Scripts/project-corruption-recovery-witness.py /usr/local/bin/swan-project-corruption-recovery-witness",
+}
+
+stage = None
+runtime_healthcheck = False
+interop_runtime_python3 = False
+found_lab_copies = set()
+
+for line in logical_lines:
+    if line.startswith("FROM "):
+        stage = line.split(" AS ")[-1] if " AS " in line else "<default>"
+        continue
+    if "notification-config.json" in line:
         if stage != "interop-notification-config":
             raise SystemExit(
                 "the lab notification configuration must not enter stage "
                 f"{stage}; only interop-notification-config may carry it"
             )
-    if "/etc/swan/interop" in stripped and not stripped.startswith("#"):
+    if "/etc/swan/interop" in line:
         raise SystemExit(
             "no image stage may create /etc/swan/interop; it is a mount point"
         )
+    if stage == "runtime" and line.startswith("HEALTHCHECK "):
+        if "curl " in line and "http://127.0.0.1:3000/health" in line:
+            runtime_healthcheck = True
+    if any(token in line for token in lab_script_tokens):
+        if stage != "interop-runtime":
+            raise SystemExit(
+                f"lab scripts must not enter stage {stage}; only interop-runtime may carry them"
+            )
+    if stage == "interop-runtime":
+        if line in required_lab_copies:
+            found_lab_copies.add(line)
+        if line.startswith("RUN ") and "apt-get install" in line and "python3" in line:
+            interop_runtime_python3 = True
+
+if not runtime_healthcheck:
+    raise SystemExit(
+        "the runtime stage must define a HEALTHCHECK probing http://127.0.0.1:3000/health with curl"
+    )
+if not interop_runtime_python3:
+    raise SystemExit("interop-runtime must install python3 for lab witness scripts")
+if found_lab_copies != required_lab_copies:
+    missing = sorted(required_lab_copies - found_lab_copies)
+    raise SystemExit(f"interop-runtime is missing required lab script copies: {missing}")
 if stage != "<default>":
     raise SystemExit(
         "the final Dockerfile stage must be the unnamed clean runtime, not "
         f"{stage}"
     )
 PY
-rg -q 'COPY Swan/interop/bootstrap-local-space\.sh /usr/local/bin/swan-interop-bootstrap' Dockerfile
-rg -q 'COPY Swan/interop/prepare-interop-secrets\.sh /usr/local/bin/swan-interop-prepare-secrets' Dockerfile
-rg -q 'COPY Swan/interop/prepare-caddy-trust\.sh /usr/local/bin/swan-interop-caddy-trust' Dockerfile
+rg -q 'COPY Swan/interop/bootstrap-local-space\.sh /usr/local/bin/swan-interop-bootstrap' "$dockerfile"
+rg -q 'COPY Swan/interop/prepare-interop-secrets\.sh /usr/local/bin/swan-interop-prepare-secrets' "$dockerfile"
+rg -q 'COPY Swan/interop/prepare-caddy-trust\.sh /usr/local/bin/swan-interop-caddy-trust' "$dockerfile"
+rg -q 'COPY Swan/Scripts/validate-live-interop-artifact\.py /usr/local/bin/swan-validate-live-interop-artifact' "$dockerfile"
+rg -q 'COPY Swan/Scripts/project-corruption-recovery-witness\.py /usr/local/bin/swan-project-corruption-recovery-witness' "$dockerfile"
 rg -q 'COPY Swan/interop/run-reference-pds\.sh /usr/local/bin/reference-pds-with-file-secrets' "$reference_pds_dockerfile"
 rg -q '^CMD \["/usr/local/bin/reference-pds-with-file-secrets",' "$reference_pds_dockerfile"
 node_image='node:24.15-alpine3.23@sha256:d1b3b4da11eefd5941e7f0b9cf17783fc99d9c6fc34884a665f40a06dbdfc94f'
@@ -1634,6 +1708,17 @@ if swan.get("privileged") not in (None, False):
     fail("effective Compose Swan runtime must not be privileged")
 if swan.get("cap_add"):
     fail("effective Compose Swan runtime must not add capabilities")
+if "ALL" not in (swan.get("cap_drop") or []):
+    fail("effective Compose Swan runtime must drop all capabilities")
+if "no-new-privileges:true" not in (swan.get("security_opt") or []):
+    fail("effective Compose Swan runtime must disable new privileges")
+if swan.get("build", {}).get("target"):
+    fail("effective Compose Swan runtime must use the default clean runtime stage")
+for lab_script_service in ("swan-secrets-init", "swan-bootstrap", "caddy-ca-ready"):
+    if services[lab_script_service].get("build", {}).get("target") != "interop-runtime":
+        fail(
+            f"effective Compose {lab_script_service} must target the lab-only interop-runtime stage"
+        )
 if swan.get("depends_on", {}).get("swan-bootstrap", {}).get("condition") != (
     "service_completed_successfully"
 ):

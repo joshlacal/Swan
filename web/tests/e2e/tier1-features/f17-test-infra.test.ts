@@ -34,7 +34,7 @@ describe('Tier 1 - F17: Test Infrastructure & Scripts', () => {
   it('T1-F17-03: setupTestEnv and teardownTestEnv cleanly manage fetch redirection and restore', async () => {
     const original = globalThis.fetch;
 
-    const env = setupTestEnv({ authenticated: false });
+    const _env = setupTestEnv({ authenticated: false });
     expect(globalThis.fetch).not.toBe(original);
 
     const resp = await fetch('/account/api/signup/policy');

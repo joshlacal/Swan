@@ -908,23 +908,7 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
         }
         switch path {
         case "step-up/password":
-            if let admission = accountDirectory as? any SwanAccountPortalLoginAdmissionDirectory {
-                guard let directPeer = context.directPeer else {
-                    throw SwanAccountPortalServiceError.unavailable
-                }
-                do {
-                    switch try await admission.admitLogin(handle: account.canonicalHandle, directPeer: directPeer, now: now) {
-                    case .allowed: break
-                    case .rateLimited: throw SwanAccountPortalServiceError.rateLimited
-                    }
-                } catch let error as SwanAccountPortalServiceError {
-                    throw error
-                } catch is AccountLoginAdmissionError {
-                    throw SwanAccountPortalServiceError.unavailable
-                } catch {
-                    throw SwanAccountPortalServiceError.unavailable
-                }
-            }
+            try await requireLoginAdmission(account: account, context: context, now: now)
             let request = try Self.decodePasswordReauthentication(payload)
             return try await passwordReauthenticate(
                 account: account,
@@ -936,14 +920,7 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
             guard let changer = accountDirectory as? DurableAccountDirectory else {
                 throw SwanAccountPortalServiceError.unsupported
             }
-            if let admission = accountDirectory as? any SwanAccountPortalLoginAdmissionDirectory {
-                guard let directPeer = context.directPeer else { throw SwanAccountPortalServiceError.unavailable }
-                switch (try? await admission.admitLogin(handle: account.canonicalHandle, directPeer: directPeer, now: now)) {
-                case .allowed?: break
-                case .rateLimited?: throw SwanAccountPortalServiceError.rateLimited
-                case nil: throw SwanAccountPortalServiceError.unavailable
-                }
-            }
+            try await requireLoginAdmission(account: account, context: context, now: now)
             let request: PasswordChangeRequest
             do {
                 guard let payload else { throw SwanAccountPortalServiceError.invalidRequest }
@@ -1128,6 +1105,7 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
                 guard let mfa else { throw SwanAccountPortalServiceError.unsupported }
                 if path == "step-up" || path == "factors/step-up" {
                     guard let factorTokens else { throw SwanAccountPortalServiceError.unsupported }
+                    try await requireLoginAdmission(account: account, context: context, now: now)
                     do {
                         let issued = try await mfa.mutate(
                             path: "factors/step-up",
@@ -1196,6 +1174,9 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
                         }
                     }
                 }
+                if path == "factors/totp/verify" || path == "factors/login" {
+                    try await requireLoginAdmission(account: account, context: context, now: now)
+                }
                 do {
                     return try await mfa.mutate(
                         path: path,
@@ -1260,6 +1241,37 @@ public struct SwanAccountPortalService: SwanAccountPortalManagementLoginServing,
                 return .init(message: "App password revoked", accountDID: account.did)
             }
             throw SwanAccountPortalServiceError.unsupported
+        }
+    }
+
+    private func requireLoginAdmission(
+        account: AccountControlAccount,
+        context: SwanAccountPortalMutationContext,
+        now: Date
+    ) async throws {
+        guard let admission = accountDirectory as? any SwanAccountPortalLoginAdmissionDirectory else {
+            return
+        }
+        guard let directPeer = context.directPeer else {
+            throw SwanAccountPortalServiceError.unavailable
+        }
+        do {
+            switch try await admission.admitLogin(
+                handle: account.canonicalHandle,
+                directPeer: directPeer,
+                now: now
+            ) {
+            case .allowed:
+                return
+            case .rateLimited:
+                throw SwanAccountPortalServiceError.rateLimited
+            }
+        } catch let error as SwanAccountPortalServiceError {
+            throw error
+        } catch is AccountLoginAdmissionError {
+            throw SwanAccountPortalServiceError.unavailable
+        } catch {
+            throw SwanAccountPortalServiceError.unavailable
         }
     }
 

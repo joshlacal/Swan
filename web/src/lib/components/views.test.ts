@@ -22,7 +22,6 @@ import {
 } from '../stores/portal';
 import { modals } from '../stores/modals';
 import { toasts } from '../stores/toasts';
-import { stepup } from '../stores/stepup';
 import type { PortalSnapshot } from '../types';
 
 describe('Modular Section Views Suite', () => {

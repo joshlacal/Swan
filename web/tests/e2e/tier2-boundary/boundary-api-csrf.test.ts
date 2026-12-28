@@ -32,11 +32,11 @@ describe('Tier 2 Boundary: API Client, CSRF, Security Headers & Error Parsing', 
     expect(token).toBeDefined();
     expect(token).toMatch(/^pre_/);
     expect(getCSRF()).toBe(token);
-    expect(backend.getCookie('swan_csrf_pre')).toBe(token);
+    expect(backend.getCookie('__Host-swan_csrf_pre')).toBe(token);
   });
 
   it('T2-API-02: rejects mutation with 403 request_not_allowed when X-Swan-CSRF header is mismatched with cookie', async () => {
-    backend.setCookie('swan_csrf', 'csrf_valid_token_123');
+    backend.setCookie('__Host-swan_csrf', 'csrf_valid_token_123');
 
     try {
       await accountFetch('sessions/revoke-others', {
@@ -56,7 +56,7 @@ describe('Tier 2 Boundary: API Client, CSRF, Security Headers & Error Parsing', 
   it('T2-API-03: rejects mutation with 403 request_not_allowed when CSRF cookie is completely missing', async () => {
     backend.clearCookies();
     // Re-set only session cookie, leaving CSRF cookie missing
-    backend.setCookie('__Secure-swan_management', session.sessionToken);
+    backend.setCookie('__Host-swan_management', session.sessionToken);
 
     try {
       await accountFetch('sessions/revoke-others', {
@@ -72,7 +72,7 @@ describe('Tier 2 Boundary: API Client, CSRF, Security Headers & Error Parsing', 
     }
   });
 
-  it('T2-API-04: rejects login when pre-auth CSRF token (swan_csrf_pre) has expired (>600s)', async () => {
+  it('T2-API-04: rejects login when pre-auth CSRF token (__Host-swan_csrf_pre) has expired (>600s)', async () => {
     setCSRF(undefined);
     backend.clearCookies();
 
@@ -108,12 +108,12 @@ describe('Tier 2 Boundary: API Client, CSRF, Security Headers & Error Parsing', 
     backend.clearCookies();
 
     const preCsrf = await bootstrap();
-    expect(backend.getCookie('swan_csrf_pre')).toBe(preCsrf);
+    expect(backend.getCookie('__Host-swan_csrf_pre')).toBe(preCsrf);
 
-    // First login succeeds and deletes swan_csrf_pre
+    // First login succeeds and deletes __Host-swan_csrf_pre
     const loginRes = await api.login({ handle: 'alice.swan.place', password: 'correct-horse-battery-staple' });
     expect(loginRes.csrf).toBeDefined();
-    expect(backend.getCookie('swan_csrf_pre')).toBeUndefined();
+    expect(backend.getCookie('__Host-swan_csrf_pre')).toBeUndefined();
 
     // Replay attempt using stale preCsrf directly against login endpoint
     const replayResp = await fetch('/account/api/login', {
@@ -121,7 +121,7 @@ describe('Tier 2 Boundary: API Client, CSRF, Security Headers & Error Parsing', 
       headers: {
         'Content-Type': 'application/json',
         'X-Swan-CSRF': preCsrf,
-        'Cookie': `swan_csrf_pre=${preCsrf}`
+        'Cookie': `__Host-swan_csrf_pre=${preCsrf}`
       },
       body: JSON.stringify({ handle: 'alice.swan.place', password: 'correct-horse-battery-staple' })
     });

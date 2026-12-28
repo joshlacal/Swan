@@ -3,6 +3,7 @@
 #include <arpa/nameser.h>
 #include <limits.h>
 #include <resolv.h>
+#include <stdlib.h>
 #include <string.h>
 
 int swan_at_handle_parse_txt_response(
@@ -74,6 +75,30 @@ int swan_at_handle_parse_txt_response(
     return (int)written;
 }
 
+int swan_at_handle_parse_query_txt_result(
+    const uint8_t *answer,
+    size_t answer_capacity,
+    int answer_length,
+    uint8_t *output,
+    size_t output_capacity
+) {
+    if (answer_length < 0) {
+        return -1;
+    }
+    if (
+        answer == NULL || answer_capacity == 0 ||
+        answer_length == 0 || (size_t)answer_length > answer_capacity
+    ) {
+        return -2;
+    }
+    return swan_at_handle_parse_txt_response(
+        answer,
+        (size_t)answer_length,
+        output,
+        output_capacity
+    );
+}
+
 int swan_at_handle_query_txt(
     const char *name,
     uint8_t *output,
@@ -83,21 +108,36 @@ int swan_at_handle_query_txt(
         return -2;
     }
 
-    unsigned char answer[65536];
-    int answer_length = res_query(
+    const size_t answer_capacity = 65536;
+    unsigned char *answer = (unsigned char *)malloc(answer_capacity);
+    if (answer == NULL) {
+        return -1;
+    }
+
+    struct __res_state state;
+    memset(&state, 0, sizeof(state));
+    if (res_ninit(&state) != 0) {
+        free(answer);
+        return -1;
+    }
+
+    int answer_length = res_nquery(
+        &state,
         name,
         ns_c_in,
         ns_t_txt,
         answer,
-        (int)sizeof(answer)
+        (int)answer_capacity
     );
-    if (answer_length < 0) {
-        return -1;
-    }
-    return swan_at_handle_parse_txt_response(
+    res_nclose(&state);
+
+    int result = swan_at_handle_parse_query_txt_result(
         answer,
-        (size_t)answer_length,
+        answer_capacity,
+        answer_length,
         output,
         output_capacity
     );
+    free(answer);
+    return result;
 }

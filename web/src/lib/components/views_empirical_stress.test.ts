@@ -1,14 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import OverviewView from './views/OverviewView.svelte';
-import ProfileView from './views/ProfileView.svelte';
-import SecurityView from './views/SecurityView.svelte';
-import RecoveryView from './views/RecoveryView.svelte';
-import SessionsView from './views/SessionsView.svelte';
-import AppsView from './views/AppsView.svelte';
-import PasswordsView from './views/PasswordsView.svelte';
-import ExportView from './views/ExportView.svelte';
-import LifecycleView from './views/LifecycleView.svelte';
 
 import {
   portal,
@@ -23,7 +14,7 @@ import {
 } from '../stores/portal';
 import { modals, activeModal } from '../stores/modals';
 import { toasts } from '../stores/toasts';
-import { api, bootstrap, setCSRF } from '../api';
+import { api, setCSRF } from '../api';
 import type { PortalSnapshot } from '../types';
 import { setupTestEnv, teardownTestEnv } from '../../../tests/e2e/harness/test-env';
 import type { MockSwanBackend, MockSession } from '../../../tests/e2e/harness/mock-backend';

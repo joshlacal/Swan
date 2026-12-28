@@ -59,7 +59,7 @@ describe('Tier 5 Adversarial - Suite 01: Base64URL & Cryptographic Encoding', ()
     ];
 
     const valid3 = 'ABC'; // 3 chars
-    const valid4 = 'ABCD'; // 4 chars
+    const _valid4 = 'ABCD'; // 4 chars
 
     for (const bad of hostileChars) {
       // 1) Test character validation when total length % 4 !== 1

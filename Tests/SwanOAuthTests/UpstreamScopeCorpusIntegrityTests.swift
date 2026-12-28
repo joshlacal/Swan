@@ -508,7 +508,7 @@ final class UpstreamScopeCorpusIntegrityTests: XCTestCase, @unchecked Sendable {
         let pkgData = try Data(contentsOf: packageJSONURL)
         let pkgJSON = try JSONSerialization.jsonObject(with: pkgData) as? [String: Any]
         let deps = pkgJSON?["dependencies"] as? [String: String] ?? [:]
-        XCTAssertEqual(deps["zod"], "3.24.2", "zod must be pinned to 3.24.2")
+        XCTAssertEqual(deps["zod"], "4.6.7", "zod must be pinned to 4.6.7")
         XCTAssertEqual(deps["iso-datestring-validator"], "2.2.2", "iso-datestring-validator must be pinned to 2.2.2")
         XCTAssertEqual(deps["multiformats"], "13.4.2", "multiformats must be pinned to 13.4.2")
 

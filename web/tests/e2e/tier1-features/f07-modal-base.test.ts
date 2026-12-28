@@ -39,7 +39,7 @@ describe('Tier 1 - F07: Accessible Modal Dialog Base', () => {
 
   it('T1-F07-03: Targeted modal dismissal by ID or type removes only that modal from stack', () => {
     const m1 = modals.push('totp-enroll');
-    const m2 = modals.push('passkey-enroll');
+    const _m2 = modals.push('passkey-enroll');
     const m3 = modals.push('did-web');
 
     expect(get(modals).stack.length).toBe(3);

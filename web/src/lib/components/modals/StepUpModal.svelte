@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { api } from '$lib/api';
-  import { stepup, type StepUpFactorKind } from '$lib/stores/stepup';
+  import { stepup } from '$lib/stores/stepup';
   import { activeFactors } from '$lib/stores/portal';
   import { performPasskeyAssertion, formatWebAuthnError } from '$lib/webauthn';
   import Modal from '$lib/components/ui/Modal.svelte';
@@ -47,8 +47,8 @@
     try {
       const res = await api.stepUpPassword(password);
       stepup.resolveStepUp(res.factorToken || true);
-    } catch (err: any) {
-      stepup.setError(err.message || 'Password incorrect.');
+    } catch (err: unknown) {
+      stepup.setError((err as { message?: string })?.message || 'Password incorrect.');
     }
   }
 
@@ -64,8 +64,8 @@
       const factor = $activeFactors.find((f) => f.kind === 'totp') || { id: 'totp_1' };
       const res = await api.stepUpTotp(factor.id, cleanCode);
       stepup.resolveStepUp(res.factorToken || true);
-    } catch (err: any) {
-      stepup.setError(err.message || 'Invalid verification code.');
+    } catch (err: unknown) {
+      stepup.setError((err as { message?: string })?.message || 'Invalid verification code.');
     }
   }
 
@@ -87,7 +87,7 @@
 
       const res = await api.submitPasskeyAssertion(assertion);
       stepup.resolveStepUp(res.factorToken || true);
-    } catch (err: any) {
+    } catch (err: unknown) {
       stepup.setError(formatWebAuthnError(err));
     }
   }
@@ -102,8 +102,8 @@
     try {
       const res = await api.stepUpRecoveryCode(recoveryCode.trim().toUpperCase());
       stepup.resolveStepUp(res.factorToken || true);
-    } catch (err: any) {
-      stepup.setError(err.message || 'Invalid or consumed recovery code.');
+    } catch (err: unknown) {
+      stepup.setError((err as { message?: string })?.message || 'Invalid or consumed recovery code.');
     }
   }
 
@@ -126,7 +126,7 @@
 >
   {#if allowedFactors.length > 1}
     <div class="verification-methods mb-4" role="tablist" aria-label="Verification method">
-      {#each allowedFactors as factor}
+      {#each allowedFactors as factor (factor)}
         <button
           type="button"
           role="tab"

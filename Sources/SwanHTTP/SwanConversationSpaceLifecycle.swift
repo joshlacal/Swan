@@ -81,10 +81,18 @@ public struct SwanConversationSpaceDeletionService: Service {
     private let lifecycle: any ConversationSpaceAuthorityLifecycle
     private let remote: any ConversationSpaceDeleting
     private let authority: String
-    private let logger = Logger(label: "swan.conversation-deletion")
+    private let logger: Logger
 
-    public init(lifecycle: any ConversationSpaceAuthorityLifecycle, remote: any ConversationSpaceDeleting, authority: String) {
-        self.lifecycle = lifecycle; self.remote = remote; self.authority = authority
+    public init(
+        lifecycle: any ConversationSpaceAuthorityLifecycle,
+        remote: any ConversationSpaceDeleting,
+        authority: String,
+        logger: Logger = Logger(label: "swan.conversation-deletion")
+    ) {
+        self.lifecycle = lifecycle
+        self.remote = remote
+        self.authority = authority
+        self.logger = logger
     }
 
     @discardableResult
@@ -100,7 +108,7 @@ public struct SwanConversationSpaceDeletionService: Service {
             } catch is CancellationError { throw CancellationError() }
             catch {
                 try await lifecycle.deferConversationSpaceDeletion(deletion, now: now ?? Date())
-                logger.warning("conversation deletion deferred", metadata: ["space": .string(deletion.space.rawValue)])
+                logger.warning("conversation deletion deferred", metadata: ["event_id": .string(deletion.eventID)])
             }
         }
         return finished

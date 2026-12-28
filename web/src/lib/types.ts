@@ -346,5 +346,5 @@ export type ModalType =
 
 export interface ModalState {
   active: ModalType | null;
-  props?: Record<string, any>;
+  props?: Record<string, unknown>;
 }

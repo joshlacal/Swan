@@ -29,20 +29,22 @@ public struct RemoteManagedSpaceAccessChecker: ManagedSpaceAccessChecking {
         _ timeout: TimeInterval,
         _ maximumResponseBodyBytes: Int
     ) async throws -> OAuthRemoteHTTPResponse
-    private let logger = SwanLog(label: "swan.managed-space")
+    private let logger: SwanLog
 
     public init(
         resolver: SwanServiceEndpointResolver,
         signer: any SpaceServiceAuthenticationIssuer,
         policy: OAuthRemoteFetchPolicy,
         transport: NIOPeerPinnedOAuthPostTransport,
-        hostnameResolver: any OAuthHostnameResolving = SystemOAuthHostnameResolver()
+        hostnameResolver: any OAuthHostnameResolving = SystemOAuthHostnameResolver(),
+        logger: SwanLog = SwanLog(label: "swan.managed-space")
     ) {
         self.init(
             resolver: resolver,
             signer: signer,
             policy: policy,
             hostnameResolver: hostnameResolver,
+            logger: logger,
             getAuthenticated: { url, approvedPeers, headers, timeout, maximumResponseBodyBytes in
                 try await transport.getAuthenticated(
                     url: url,
@@ -60,6 +62,7 @@ public struct RemoteManagedSpaceAccessChecker: ManagedSpaceAccessChecking {
         signer: any SpaceServiceAuthenticationIssuer,
         policy: OAuthRemoteFetchPolicy,
         hostnameResolver: any OAuthHostnameResolving,
+        logger: SwanLog = SwanLog(label: "swan.managed-space"),
         getAuthenticated: @escaping @Sendable (
             _ url: URL,
             _ approvedPeers: Set<OAuthIPAddress>,
@@ -72,6 +75,7 @@ public struct RemoteManagedSpaceAccessChecker: ManagedSpaceAccessChecking {
         self.signer = signer
         self.policy = policy
         self.hostnameResolver = hostnameResolver
+        self.logger = logger
         self.getAuthenticated = getAuthenticated
     }
 
@@ -87,9 +91,7 @@ public struct RemoteManagedSpaceAccessChecker: ManagedSpaceAccessChecking {
                 managingApp: managingApp
             )
         } catch {
-            logger.warning("managing app check failed", fields: [
-                "space": space.rawValue,
-            ])
+            logger.warning("managing app check failed")
             throw ManagedSpaceAccessError.upstreamFailure
         }
     }

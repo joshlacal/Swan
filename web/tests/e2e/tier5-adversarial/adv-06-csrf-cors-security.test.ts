@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { accountFetch, api, bootstrap, getCSRF, readError, setCSRF, setStepUpHandler } from '../../../src/lib/api';
+import { accountFetch, api, bootstrap, getCSRF, setCSRF, setStepUpHandler } from '../../../src/lib/api';
 import type { ApiError } from '../../../src/lib/types';
 import type { MockSession } from '../harness/mock-backend';
 import { setupTestEnv, teardownTestEnv } from '../harness/test-env';
@@ -137,7 +137,7 @@ describe('Tier 5 Adversarial: CSRF, CORS, Origin Spoofing & Verb Routing Securit
       headers: {
         'Content-Type': 'application/json',
         'X-Swan-CSRF': preCsrf,
-        Cookie: `swan_csrf_pre=${preCsrf}`
+        Cookie: `__Host-swan_csrf_pre=${preCsrf}`
       },
       body: JSON.stringify({ handle: 'alice.swan.place', password: 'correct-horse-battery-staple' })
     });
@@ -184,10 +184,10 @@ describe('Tier 5 Adversarial: CSRF, CORS, Origin Spoofing & Verb Routing Securit
     expect(getCSRF()).toBe('stale_csrf_token_abc');
 
     // Simulate server rejecting stale token once, then client re-bootstrapping
-    let attempt = 0;
+    let _attempt = 0;
     backend.addInterceptor((req) => {
       if (req.url.includes('/account/api/sessions/revoke-others')) {
-        attempt++;
+        _attempt++;
         const reqCsrf = req.headers['x-swan-csrf'] || req.headers['X-Swan-CSRF'];
         if (reqCsrf === 'stale_csrf_token_abc') {
           return {
@@ -219,7 +219,7 @@ describe('Tier 5 Adversarial: CSRF, CORS, Origin Spoofing & Verb Routing Securit
   it('T5-SEC-10: rejects asymmetric CSRF attacks where header is valid but cookie is missing or mismatched', async () => {
     // Case 1: Valid header, missing cookie
     backend.clearCookies();
-    backend.setCookie('__Secure-swan_management', session.sessionToken);
+    backend.setCookie('__Host-swan_management', session.sessionToken);
 
     try {
       await accountFetch('sessions/revoke-others', {
@@ -235,7 +235,7 @@ describe('Tier 5 Adversarial: CSRF, CORS, Origin Spoofing & Verb Routing Securit
     }
 
     // Case 2: Cookie present with mismatched value
-    backend.setCookie('swan_csrf', 'different_cookie_token');
+    backend.setCookie('__Host-swan_csrf', 'different_cookie_token');
     try {
       await accountFetch('sessions/revoke-others', {
         method: 'POST',

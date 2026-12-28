@@ -1,10 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   accountFetch,
-  api,
   bootstrap,
   getCSRF,
-  readError,
   setCSRF,
   setStepUpHandler
 } from '../../../src/lib/api';
@@ -54,7 +52,7 @@ describe('Tier 1 - F01: Typed Models & API Client', () => {
     // Prepare bootstrap pre-auth token on the mock server
     const bootstrapResp = await fetch('/account/api/bootstrap');
     const bootData = await bootstrapResp.json();
-    backend.setCookie('swan_csrf_pre', bootData.csrf);
+    backend.setCookie('__Host-swan_csrf_pre', bootData.csrf);
 
     const csrf = await bootstrap();
     setCSRF(csrf);
@@ -64,8 +62,8 @@ describe('Tier 1 - F01: Typed Models & API Client', () => {
     expect(getCSRF()).toBe(csrf);
 
     // Make an authenticated mutation
-    backend.setCookie('__Secure-swan_management', session.sessionToken);
-    backend.setCookie('swan_csrf', session.csrfToken);
+    backend.setCookie('__Host-swan_management', session.sessionToken);
+    backend.setCookie('__Host-swan_csrf', session.csrfToken);
     setCSRF(session.csrfToken);
 
     const result = await accountFetch<{ message: string }>('sessions/revoke-others', {

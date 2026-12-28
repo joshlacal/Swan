@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { api, setCSRF } from '../../../src/lib/api';
 import { performPasskeyAssertion } from '../../../src/lib/webauthn';
-import type { WebAuthnStepUpChallenge } from '../../../src/lib/types';
 import {
   createMockPublicKeyCredential,
   mockWebAuthnGet,

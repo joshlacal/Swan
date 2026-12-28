@@ -597,7 +597,7 @@ final class Task4PortalProjectionIdentityTests: XCTestCase, @unchecked Sendable 
         // Hostile origin: the mutation is refused before any session work.
         var hostile = baseHeaders
         hostile[HTTPField.Name("Origin")!] = "https://evil.example"
-        hostile[.cookie] = "__Secure-swan_management=\(issued.sessionValue); swan_csrf=\(issued.csrfValue)"
+        hostile[.cookie] = "__Host-swan_management=\(issued.sessionValue); __Host-swan_csrf=\(issued.csrfValue)"
         let hostileHeaders = hostile
         try await application.test(.router) { client in
             try await client.execute(
@@ -610,7 +610,7 @@ final class Task4PortalProjectionIdentityTests: XCTestCase, @unchecked Sendable 
         // Duplicate cookies: an attacker-controlled first CSRF value cannot
         // authenticate; only the exact cookie/header pair does.
         var dupFirstAttacker = baseHeaders
-        dupFirstAttacker[.cookie] = "__Secure-swan_management=\(issued.sessionValue); swan_csrf=ATTACKER; swan_csrf=\(issued.csrfValue)"
+        dupFirstAttacker[.cookie] = "__Host-swan_management=\(issued.sessionValue); __Host-swan_csrf=ATTACKER; __Host-swan_csrf=\(issued.csrfValue)"
         let dupFirstAttackerHeaders = dupFirstAttacker
         try await application.test(.router) { client in
             try await client.execute(
@@ -620,7 +620,7 @@ final class Task4PortalProjectionIdentityTests: XCTestCase, @unchecked Sendable 
             }
         }
         var dupValidFirst = baseHeaders
-        dupValidFirst[.cookie] = "__Secure-swan_management=\(issued.sessionValue); swan_csrf=\(issued.csrfValue); swan_csrf=ATTACKER"
+        dupValidFirst[.cookie] = "__Host-swan_management=\(issued.sessionValue); __Host-swan_csrf=\(issued.csrfValue); __Host-swan_csrf=ATTACKER"
         let dupValidFirstHeaders = dupValidFirst
         try await application.test(.router) { client in
             try await client.execute(
@@ -633,7 +633,7 @@ final class Task4PortalProjectionIdentityTests: XCTestCase, @unchecked Sendable 
         // Route fallback: unknown account API paths 404 instead of reaching
         // the SPA or a proxy handler.
         var unknown = baseHeaders
-        unknown[.cookie] = "__Secure-swan_management=\(issued.sessionValue); swan_csrf=\(issued.csrfValue)"
+        unknown[.cookie] = "__Host-swan_management=\(issued.sessionValue); __Host-swan_csrf=\(issued.csrfValue)"
         let unknownHeaders = unknown
         try await application.test(.router) { client in
             try await client.execute(

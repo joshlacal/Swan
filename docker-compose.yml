@@ -9,6 +9,7 @@ services:
     build:
       context: ..
       dockerfile: Swan/Dockerfile
+      target: interop-runtime
     user: root
     entrypoint: ["/usr/local/bin/swan-interop-prepare-secrets"]
     environment:
@@ -70,6 +71,7 @@ services:
     build:
       context: ..
       dockerfile: Swan/Dockerfile
+      target: interop-runtime
     user: swan
     entrypoint: ["/usr/local/bin/swan-interop-bootstrap"]
     command: []
@@ -99,6 +101,10 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     command:
       - serve
       - --host
@@ -247,6 +253,7 @@ services:
     build:
       context: ..
       dockerfile: Swan/Dockerfile
+      target: interop-runtime
     user: root
     entrypoint: ["/usr/local/bin/swan-interop-caddy-trust"]
     volumes:

@@ -16,12 +16,17 @@ import XCTest
 final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
     private static let did = "did:plc:abcdefghijklmnopqrstuvwx"
     private static let otherDID = "did:plc:bcdefghijklmnopqrstuvwxy"
+    private static let appViewDID = SwanActorPreferencesXRPC.defaultAppViewDID
+    private static let appViewServiceFragment = SwanActorPreferencesXRPC.defaultAppViewServiceFragment
+    private static let appViewAud = "\(appViewDID)#\(appViewServiceFragment)"
+    private static let pdsAud = "did:web:pds.example.com#atproto_pds"
+    private static let realisticScopes: Set<String> = ["atproto", "transition:generic"]
 
     func testUnwrittenPreferencesReturnEmptyArray() async throws {
         try await withPreferencesStore { store in
             let app = self.makeApp(
                 authorizer: PreferencesAuthorizer(
-                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: Self.realisticScopes))
                 ),
                 store: store
             )
@@ -52,7 +57,7 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
         try await withPreferencesStore { store in
             let app = self.makeApp(
                 authorizer: PreferencesAuthorizer(
-                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: Self.realisticScopes))
                 ),
                 store: store
             )
@@ -94,7 +99,7 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
                         .accountLegacySession(
                             subject: Self.did,
                             permissions: SwanScopePermissions(
-                                rawScopes: ["atproto"],
+                                rawScopes: ["atproto", "transition:generic"],
                                 subject: Self.did
                             )
                         )
@@ -130,7 +135,7 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
                         .accountLegacySession(
                             subject: Self.did,
                             permissions: SwanScopePermissions(
-                                rawScopes: ["atproto"],
+                                rawScopes: ["atproto", "transition:generic"],
                                 subject: Self.did
                             )
                         )
@@ -199,13 +204,13 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
         try await withPreferencesStore { store in
             let appA = self.makeApp(
                 authorizer: PreferencesAuthorizer(
-                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: Self.realisticScopes))
                 ),
                 store: store
             )
             let appB = self.makeApp(
                 authorizer: PreferencesAuthorizer(
-                    result: .success(.accountOAuthForTesting(subject: Self.otherDID, scopes: ["atproto"]))
+                    result: .success(.accountOAuthForTesting(subject: Self.otherDID, scopes: Self.realisticScopes))
                 ),
                 store: store
             )
@@ -273,7 +278,7 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
         try await withPreferencesStore { store in
             let app = self.makeApp(
                 authorizer: PreferencesAuthorizer(
-                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: Self.realisticScopes))
                 ),
                 store: store
             )
@@ -334,7 +339,7 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
             )
             let capability = SwanActorPreferencesXRPCServer(
                 authorizer: PreferencesAuthorizer(
-                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: Self.realisticScopes))
                 ),
                 store: control
             )
@@ -387,7 +392,7 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
         try await withPreferencesStore { store in
             let app = self.makeApp(
                 authorizer: PreferencesAuthorizer(
-                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+                    result: .success(.accountOAuthForTesting(subject: Self.did, scopes: Self.realisticScopes))
                 ),
                 store: store
             )
@@ -414,6 +419,362 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
                 ) { response in
                     XCTAssertEqual(response.status, .ok)
                     XCTAssertEqual(self.bodyString(response), #"{"preferences":[]}"#)
+                }
+            }
+        }
+    }
+
+    func testMinimalATProtoScopeIsDeniedOnPreferencesRoutesAndLogsScopeDenied() async throws {
+        try await withPreferencesStore { store in
+            let authorizer = PreferencesAuthorizer(
+                result: .success(.accountOAuthForTesting(subject: Self.did, scopes: ["atproto"]))
+            )
+            let logCapture = PreferencesScopeLogCapture()
+            let app = self.makeApp(
+                authorizer: authorizer,
+                store: store,
+                logger: logCapture.makeLogger(label: "SwanActorPreferencesXRPCTests.scope-denied")
+            )
+            try await app.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                    let rendered = self.bodyString(response)
+                    XCTAssertFalse(rendered.contains("rpc:"))
+                    XCTAssertFalse(rendered.contains(Self.appViewDID))
+                }
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.putPreferences",
+                    method: .post,
+                    headers: self.jsonHeaders(),
+                    body: ByteBuffer(string: #"{"preferences":[{"$type":"app.bsky.actor.defs#adultContentPref","enabled":true}]}"#)
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                    let rendered = self.bodyString(response)
+                    XCTAssertFalse(rendered.contains("rpc:"))
+                    XCTAssertFalse(rendered.contains(Self.appViewDID))
+                }
+            }
+
+            let callCount = await authorizer.callCount()
+            XCTAssertEqual(callCount, 2)
+            let stored = try await store.actorPreferences(did: Self.did)
+            XCTAssertNil(stored)
+
+            let denials = logCapture.scopeDeniedEntries()
+            XCTAssertEqual(denials.count, 2)
+            XCTAssertEqual(denials[0].level, .info)
+            XCTAssertEqual(denials[0].route, "/xrpc/app.bsky.actor.getPreferences")
+            XCTAssertEqual(
+                denials[0].needed,
+                "rpc:app.bsky.actor.getPreferences?aud=did:web:api.bsky.app%23bsky_appview"
+            )
+            XCTAssertEqual(denials[1].level, .info)
+            XCTAssertEqual(denials[1].route, "/xrpc/app.bsky.actor.putPreferences")
+            XCTAssertEqual(
+                denials[1].needed,
+                "rpc:app.bsky.actor.putPreferences?aud=did:web:api.bsky.app%23bsky_appview"
+            )
+        }
+    }
+
+    func testExactRPCScopeGrantsOnlyMatchingMethodAndAudience() async throws {
+        try await withPreferencesStore { store in
+            let getOnlyApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(.accountOAuthForTesting(
+                        subject: Self.did,
+                        scopes: ["atproto", "rpc:app.bsky.actor.getPreferences?aud=\(Self.appViewAud)"]
+                    ))
+                ),
+                store: store
+            )
+            try await getOnlyApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                    XCTAssertEqual(self.bodyString(response), #"{"preferences":[]}"#)
+                }
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.putPreferences",
+                    method: .post,
+                    headers: self.jsonHeaders(),
+                    body: ByteBuffer(string: #"{"preferences":[]}"#)
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+            }
+
+            let putOnlyApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(.accountOAuthForTesting(
+                        subject: Self.did,
+                        scopes: ["atproto", "rpc:app.bsky.actor.putPreferences?aud=\(Self.appViewAud)"]
+                    ))
+                ),
+                store: store
+            )
+            try await putOnlyApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.putPreferences",
+                    method: .post,
+                    headers: self.jsonHeaders(),
+                    body: ByteBuffer(string: #"{"preferences":[]}"#)
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                }
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+            }
+
+            // A token scoped to the PDS DID rather than the configured AppView
+            // must not match: upstream `computeProxyTo` uses `bskyAppView.did#bsky_appview`.
+            let pdsAudApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(.accountOAuthForTesting(
+                        subject: Self.did,
+                        scopes: ["atproto", "rpc:app.bsky.actor.getPreferences?aud=\(Self.pdsAud)"]
+                    ))
+                ),
+                store: store
+            )
+            try await pdsAudApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+            }
+
+            let wrongAudApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(.accountOAuthForTesting(
+                        subject: Self.did,
+                        scopes: ["atproto", "rpc:app.bsky.actor.getPreferences?aud=did:web:other.example.com#bsky_appview"]
+                    ))
+                ),
+                store: store
+            )
+            try await wrongAudApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+            }
+
+            let wildcardAudApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(.accountOAuthForTesting(
+                        subject: Self.did,
+                        scopes: ["atproto", "rpc:app.bsky.actor.getPreferences?aud=*"]
+                    ))
+                ),
+                store: store
+            )
+            try await wildcardAudApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                }
+            }
+        }
+    }
+
+    func testConfiguredAppViewAudienceAndProxyHeaderHandling() async throws {
+        try await withPreferencesStore { store in
+            let customDID = "did:web:custom.appview.example"
+            let customFragment = "custom_appview"
+            let customAud = "\(customDID)#\(customFragment)"
+
+            let customAllowedApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(.accountOAuthForTesting(
+                        subject: Self.did,
+                        scopes: [
+                            "atproto",
+                            "rpc:app.bsky.actor.getPreferences?aud=\(customAud)",
+                            "rpc:app.bsky.actor.putPreferences?aud=\(customAud)",
+                        ]
+                    ))
+                ),
+                store: store,
+                appViewDID: customDID,
+                appViewServiceFragment: customFragment
+            )
+            try await customAllowedApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                }
+                var matchingProxyHeaders = self.jsonHeaders()
+                matchingProxyHeaders[HTTPField.Name("atproto-proxy")!] = customAud
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.putPreferences",
+                    method: .post,
+                    headers: matchingProxyHeaders,
+                    body: ByteBuffer(string: #"{"preferences":[]}"#)
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                }
+            }
+
+            let customDeniedDefaultAudApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(.accountOAuthForTesting(
+                        subject: Self.did,
+                        scopes: ["atproto", "rpc:app.bsky.actor.getPreferences?aud=\(Self.appViewAud)"]
+                    ))
+                ),
+                store: store,
+                appViewDID: customDID,
+                appViewServiceFragment: customFragment
+            )
+            try await customDeniedDefaultAudApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+            }
+
+            let authorizer = PreferencesAuthorizer(
+                result: .success(.accountOAuthForTesting(
+                    subject: Self.did,
+                    scopes: ["atproto", "rpc:app.bsky.actor.getPreferences?aud=did:web:other.example#bsky_appview"]
+                ))
+            )
+            let defaultApp = self.makeApp(authorizer: authorizer, store: store)
+            try await defaultApp.test(.live) { client in
+                // Non-matching `atproto-proxy` must be rejected with 400 before
+                // hitting the authorizer: Swan never proxies preferences and
+                // must not serve local Bluesky preferences under another
+                // service's audience.
+                var otherProxy: HTTPFields = [:]
+                otherProxy[HTTPField.Name("atproto-proxy")!] = "did:web:other.example#bsky_appview"
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get,
+                    headers: otherProxy
+                ) { response in
+                    self.assertError(response, status: .badRequest, code: "InvalidRequest")
+                }
+
+                // Malformed `atproto-proxy` is 400 before authorization.
+                var malformedProxy = self.jsonHeaders()
+                malformedProxy[HTTPField.Name("atproto-proxy")!] = "not-a-did"
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.putPreferences",
+                    method: .post,
+                    headers: malformedProxy,
+                    body: ByteBuffer(string: #"{"preferences":[]}"#)
+                ) { response in
+                    self.assertError(response, status: .badRequest, code: "InvalidRequest")
+                }
+
+                // Duplicate `atproto-proxy` headers are 400 before authorization.
+                var duplicateProxy: HTTPFields = [:]
+                duplicateProxy.append(
+                    HTTPField(name: HTTPField.Name("atproto-proxy")!, value: Self.appViewAud)
+                )
+                duplicateProxy.append(
+                    HTTPField(name: HTTPField.Name("atproto-proxy")!, value: "did:web:other.example#bsky_appview")
+                )
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get,
+                    headers: duplicateProxy
+                ) { response in
+                    self.assertError(response, status: .badRequest, code: "InvalidRequest")
+                }
+            }
+            let calls = await authorizer.callCount()
+            XCTAssertEqual(calls, 0)
+        }
+    }
+
+    func testLegacySessionEnforcesRPCScope() async throws {
+        try await withPreferencesStore { store in
+            let logCapture = PreferencesScopeLogCapture()
+            let deniedApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(
+                        .accountLegacySession(
+                            subject: Self.did,
+                            permissions: SwanScopePermissions(
+                                rawScopes: ["atproto"],
+                                subject: Self.did
+                            )
+                        )
+                    )
+                ),
+                store: store,
+                logger: logCapture.makeLogger(label: "SwanActorPreferencesXRPCTests.legacy-denied")
+            )
+            try await deniedApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.putPreferences",
+                    method: .post,
+                    headers: self.jsonHeaders(),
+                    body: ByteBuffer(string: #"{"preferences":[]}"#)
+                ) { response in
+                    self.assertError(response, status: .unauthorized, code: "Unauthorized")
+                }
+            }
+            let denials = logCapture.scopeDeniedEntries()
+            XCTAssertEqual(denials.count, 2)
+            XCTAssertEqual(denials[0].route, "/xrpc/app.bsky.actor.getPreferences")
+            XCTAssertEqual(denials[1].route, "/xrpc/app.bsky.actor.putPreferences")
+
+            let allowedApp = self.makeApp(
+                authorizer: PreferencesAuthorizer(
+                    result: .success(
+                        .accountLegacySession(
+                            subject: Self.did,
+                            permissions: SwanScopePermissions(
+                                rawScopes: ["atproto", "transition:generic"],
+                                subject: Self.did
+                            )
+                        )
+                    )
+                ),
+                store: store
+            )
+            try await allowedApp.test(.live) { client in
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.putPreferences",
+                    method: .post,
+                    headers: self.jsonHeaders(),
+                    body: ByteBuffer(string: #"{"preferences":[]}"#)
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                }
+                try await client.execute(
+                    uri: "/xrpc/app.bsky.actor.getPreferences",
+                    method: .get
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
                 }
             }
         }
@@ -471,13 +832,18 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
 
     private func makeApp(
         authorizer: PreferencesAuthorizer,
-        store: any ActorPreferencesStore
+        store: any ActorPreferencesStore,
+        appViewDID: String = SwanActorPreferencesXRPCTests.appViewDID,
+        appViewServiceFragment: String = SwanActorPreferencesXRPCTests.appViewServiceFragment,
+        logger: Logger = Logger(label: "SwanActorPreferencesXRPCTests")
     ) -> some ApplicationProtocol {
         let router = Router(context: SwanHTTPRequestContext.self)
         registerSwanActorPreferencesXRPC(
             on: router,
             authorizer: authorizer,
-            store: store
+            store: store,
+            appViewDID: appViewDID,
+            appViewServiceFragment: appViewServiceFragment
         )
         return Application(
             router: router,
@@ -485,7 +851,7 @@ final class SwanActorPreferencesXRPCTests: XCTestCase, @unchecked Sendable {
                 address: .hostname("127.0.0.1", port: 0),
                 serverName: "swan-actor-preferences-tests"
             ),
-            logger: Logger(label: "SwanActorPreferencesXRPCTests")
+            logger: logger
         )
     }
 
@@ -556,6 +922,7 @@ private actor ParkingActorPreferencesStore: ActorPreferencesStore {
 
 private actor PreferencesAuthorizer: SwanActorPreferencesResourceAuthorizing {
     private let result: Result<AuthorizationContext, SwanResourceAuthorizationFailure>
+    private var invocations = 0
 
     init(result: Result<AuthorizationContext, SwanResourceAuthorizationFailure>) {
         self.result = result
@@ -567,10 +934,66 @@ private actor PreferencesAuthorizer: SwanActorPreferencesResourceAuthorizing {
         fixedPath _: String,
         now _: Date
     ) async throws -> AuthorizationContext {
-        try result.get()
+        invocations += 1
+        return try result.get()
     }
 
     func issueActorPreferencesNonce(now _: Date) async -> String {
         "test-nonce"
+    }
+
+    func callCount() -> Int {
+        invocations
+    }
+}
+
+private final class PreferencesScopeLogCapture: @unchecked Sendable {
+    struct Entry: Sendable, Equatable {
+        let level: Logger.Level
+        let message: String
+        let route: String?
+        let needed: String?
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    func record(_ entry: Entry) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.append(entry)
+    }
+
+    func scopeDeniedEntries() -> [Entry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.filter { $0.message == "scope denied" }
+    }
+
+    func makeLogger(label: String) -> Logger {
+        Logger(label: label) { _ in
+            Handler(capture: self)
+        }
+    }
+
+    private struct Handler: LogHandler {
+        let capture: PreferencesScopeLogCapture
+        var metadata: Logger.Metadata = [:]
+        var logLevel: Logger.Level = .trace
+
+        subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+            get { metadata[key] }
+            set { metadata[key] = newValue }
+        }
+
+        func log(event: LogEvent) {
+            let merged = self.metadata.merging(event.metadata ?? [:]) { _, new in new }
+            capture.record(.init(
+                level: event.level,
+                message: event.message.description,
+                route: merged["route"]?.description,
+                needed: merged["needed"]?.description
+            ))
+        }
     }
 }

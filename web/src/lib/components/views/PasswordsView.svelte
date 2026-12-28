@@ -156,7 +156,7 @@
               </div>
               {#if password.scopes?.length}
                 <div class="flex flex-wrap gap-1 mt-2">
-                  {#each password.scopes as scope}
+                  {#each password.scopes as scope (scope)}
                     <span class="badge badge-neutral badge-sm">{scope}</span>
                   {/each}
                 </div>

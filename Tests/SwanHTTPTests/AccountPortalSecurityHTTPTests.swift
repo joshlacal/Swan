@@ -140,9 +140,9 @@ final class AccountPortalSecurityHTTPTests: XCTestCase, @unchecked Sendable {
             HTTPField.Name("X-Swan-CSRF")!: issued.csrfValue,
             HTTPField.Name("X-Swan-Step-Up")!: "receipt-once"
         ]
-        mutableHeaders[.cookie] = "__Secure-swan_management=\(issued.sessionValue); swan_csrf=\(issued.csrfValue)"
+        mutableHeaders[.cookie] = "__Host-swan_management=\(issued.sessionValue); __Host-swan_csrf=\(issued.csrfValue)"
         let headers = mutableHeaders
-        XCTAssertEqual(headers[.cookie], "__Secure-swan_management=\(issued.sessionValue); swan_csrf=\(issued.csrfValue)")
+        XCTAssertEqual(headers[.cookie], "__Host-swan_management=\(issued.sessionValue); __Host-swan_csrf=\(issued.csrfValue)")
         _ = try await sessions.authenticate(sessionValue: issued.sessionValue, now: now)
 
         try await application.test(.router) { client in
@@ -471,14 +471,14 @@ final class AccountPortalSecurityHTTPTests: XCTestCase, @unchecked Sendable {
             try await client.execute(
                 uri: "/account/api/portal",
                 method: .get,
-                headers: [HTTPField.Name("Cookie")!: "__Secure-swan_management=not-a-valid-session"]
+                headers: [HTTPField.Name("Cookie")!: "__Host-swan_management=not-a-valid-session"]
             ) { response in
                 XCTAssertEqual(response.status, .unauthorized)
             }
             try await client.execute(
                 uri: "/xrpc/test",
                 method: .get,
-                headers: [HTTPField.Name("Cookie")!: "__Secure-swan_management=not-a-valid-session"]
+                headers: [HTTPField.Name("Cookie")!: "__Host-swan_management=not-a-valid-session"]
             ) { response in
                 XCTAssertEqual(response.status, .ok)
             }
@@ -1014,6 +1014,266 @@ final class AccountPortalSecurityHTTPTests: XCTestCase, @unchecked Sendable {
         return (status, family != nil)
     }
 
+    func testMFAStepUpAndTOTPVerifyRoutesReturn429AfterRepeatedFailures() async throws {
+        for path in ["step-up", "factors/step-up", "factors/totp/verify"] {
+            let root = FileManager.default.temporaryDirectory
+                .appending(path: "AccountPortalSecurityHTTPTests-mfa-429-\(UUID().uuidString)")
+            let database = try await SQLiteControlDatabase(dataDirectory: root)
+            defer {
+                Task {
+                    try? await database.close()
+                    try? FileManager.default.removeItem(at: root)
+                }
+            }
+            let did = "did:plc:abcdefghijklmnopqrstuvwx"
+            let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+            _ = try await database.createAccount(
+                try AccountControlRegistration(
+                    did: did,
+                    canonicalHandle: "mfa-http-rate.example",
+                    passwordVerifier: "$argon2id$v=19$m=65536,t=2,p=1$initialsalt$initial-precomputed-verifier",
+                    signingKey: try .init(purpose: .signing, generation: 1),
+                    rotationKey: try .init(purpose: .rotation, generation: 1),
+                    createdAt: now.addingTimeInterval(-100)
+                )
+            )
+            let sessions = SwanManagementSessionRuntime(
+                store: database,
+                preAuthStore: database,
+                csrfStore: database,
+                preAuthSessionCoordinator: database
+            )
+            let factorTokens = FactorTokenService(store: database)
+            let runtime = try SwanAccountPortalMFARuntime(
+                factors: database,
+                totpSecrets: database,
+                replayStore: database,
+                recoveryStore: database,
+                webAuthnCredentials: database,
+                webAuthnChallenges: database,
+                webAuthnEnrollmentStore: database,
+                factorTokens: factorTokens,
+                accountKEK: Data(repeating: 0x4B, count: 32),
+                accountKEKID: "primary",
+                relyingPartyID: "swan.example",
+                origin: "https://swan.example"
+            )
+            let issued = try await sessions.issue(
+                accountDID: did,
+                strength: path == "factors/totp/verify" ? .stepUpPassword(verifiedAt: now) : .password,
+                now: now
+            )
+            let secretBase32 = "GEZDGNBVGY3TQOJQ"
+            let secret = try TOTPAuthenticator.decodeBase32(secretBase32)
+            let counter = UInt64(max(0, Int64(now.timeIntervalSince1970) / 30))
+            let activationCode = try TOTPAuthenticator.code(secret: secret, counter: counter)
+            let validWindowCodes = Set(
+                [counter > 0 ? counter - 1 : counter, counter, counter + 1].compactMap {
+                    try? TOTPAuthenticator.code(secret: secret, counter: $0)
+                }
+            )
+            let wrongCode = ["000000", "111111", "222222", "333333"].first { !validWindowCodes.contains($0) }!
+            _ = try await runtime.mutate(
+                path: "factors/totp",
+                accountDID: did,
+                sessionID: issued.metadata.sessionID.rawValue,
+                strength: .stepUpPassword(verifiedAt: now),
+                payload: try JSONSerialization.data(withJSONObject: [
+                    "kind": "totp",
+                    "factorID": "totp-http",
+                    "label": "Authenticator",
+                    "secret": secretBase32
+                ]),
+                now: now
+            )
+            if path != "factors/totp/verify" {
+                _ = try await runtime.mutate(
+                    path: "factors/totp/verify",
+                    accountDID: did,
+                    sessionID: issued.metadata.sessionID.rawValue,
+                    strength: .stepUpPassword(verifiedAt: now),
+                    payload: try JSONSerialization.data(withJSONObject: [
+                        "factorID": "totp-http",
+                        "code": activationCode
+                    ]),
+                    now: now
+                )
+            }
+            let storedAccount = try await database.account(did: did)
+            let account = try XCTUnwrap(storedAccount)
+            let admission = AccountLoginAdmissionService(
+                store: database,
+                key: try AccountLoginAdmissionKey(Data(repeating: 0x77, count: 32)),
+                policy: try AccountLoginAdmissionPolicy(
+                    handleAttempts: 20,
+                    directPeerAttempts: 20,
+                    pairAttempts: 2
+                )
+            )
+            let service = SwanAccountPortalService(
+                accountDirectory: AdmissionPortalAccountDirectory(account: account, admission: admission),
+                factors: database,
+                mfa: runtime,
+                factorTokens: factorTokens,
+                sessions: sessions
+            )
+            let buildDirectory = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .appending(path: "portal-assets-mfa-rate-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: buildDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try Data("<!doctype html><title>Swan</title>".utf8).write(to: buildDirectory.appending(path: "index.html"))
+            addTeardownBlock {
+                try? FileManager.default.removeItem(at: buildDirectory)
+            }
+            let configuration = try SwanAccountPortalConfiguration(
+                publicOrigin: URL(string: "https://accounts.example")!,
+                staticDirectory: buildDirectory
+            )
+            let router = Router(context: SwanHTTPRequestContext.self)
+            SwanAccountPortalHTTP(configuration: configuration, sessions: sessions, service: service)
+                .register(on: router)
+            let app = Application(
+                router: router,
+                configuration: .init(address: .hostname("127.0.0.1", port: 0), serverName: "portal-mfa-rate"),
+                logger: Logger(label: "portal-mfa-rate")
+            )
+            var mutableHeaders = HTTPFields()
+            mutableHeaders[.contentType] = "application/json"
+            mutableHeaders[HTTPField.Name("Origin")!] = "https://accounts.example"
+            mutableHeaders[HTTPField.Name("Sec-Fetch-Site")!] = "same-origin"
+            mutableHeaders[HTTPField.Name("X-Swan-CSRF")!] = issued.csrfValue
+            mutableHeaders[.cookie] = "\(SwanManagementSessionRuntime.sessionCookieName)=\(issued.sessionValue); \(SwanManagementSessionRuntime.csrfCookieName)=\(issued.csrfValue)"
+            let headers = mutableHeaders
+            let body = path == "factors/totp/verify"
+                ? #"{"factorID":"totp-http","code":"\#(wrongCode)"}"#
+                : #"{"kind":"totp","factorID":"totp-http","code":"\#(wrongCode)"}"#
+
+            try await app.test(.live) { client in
+                for attempt in 1 ... 2 {
+                    try await client.execute(
+                        uri: "/account/api/\(path)",
+                        method: .post,
+                        headers: headers,
+                        body: ByteBuffer(string: body)
+                    ) { response in
+                        XCTAssertEqual(response.status, .forbidden, "attempt \(attempt) on \(path)")
+                    }
+                }
+                try await client.execute(
+                    uri: "/account/api/\(path)",
+                    method: .post,
+                    headers: headers,
+                    body: ByteBuffer(string: body)
+                ) { response in
+                    XCTAssertEqual(response.status, .tooManyRequests, "expected 429 on \(path)")
+                    let responseBody = String(decoding: response.body.readableBytesView, as: UTF8.self)
+                    XCTAssertTrue(responseBody.contains("rate_limited"), responseBody)
+                }
+            }
+        }
+    }
+
+    func testMFAStepUpAndTOTPVerifyRoutesFailClosedWith503WhenDirectPeerIsAbsent() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "AccountPortalSecurityHTTPTests-mfa-503-\(UUID().uuidString)")
+        let database = try await SQLiteControlDatabase(dataDirectory: root)
+        defer {
+            Task {
+                try? await database.close()
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+        let did = "did:plc:abcdefghijklmnopqrstuvwx"
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        _ = try await database.createAccount(
+            try AccountControlRegistration(
+                did: did,
+                canonicalHandle: "mfa-http-503.example",
+                passwordVerifier: "$argon2id$v=19$m=65536,t=2,p=1$initialsalt$initial-precomputed-verifier",
+                signingKey: try .init(purpose: .signing, generation: 1),
+                rotationKey: try .init(purpose: .rotation, generation: 1),
+                createdAt: now.addingTimeInterval(-100)
+            )
+        )
+        let sessions = SwanManagementSessionRuntime(
+            store: database,
+            preAuthStore: database,
+            csrfStore: database,
+            preAuthSessionCoordinator: database
+        )
+        let factorTokens = FactorTokenService(store: database)
+        let runtime = try SwanAccountPortalMFARuntime(
+            factors: database,
+            totpSecrets: database,
+            replayStore: database,
+            recoveryStore: database,
+            webAuthnCredentials: database,
+            webAuthnChallenges: database,
+            webAuthnEnrollmentStore: database,
+            factorTokens: factorTokens,
+            accountKEK: Data(repeating: 0x4B, count: 32),
+            accountKEKID: "primary",
+            relyingPartyID: "swan.example",
+            origin: "https://swan.example"
+        )
+        let issued = try await sessions.issue(
+            accountDID: did,
+            strength: .stepUpPassword(verifiedAt: now),
+            now: now
+        )
+        let storedAccount = try await database.account(did: did)
+        let account = try XCTUnwrap(storedAccount)
+        let admission = AccountLoginAdmissionService(
+            store: database,
+            key: try AccountLoginAdmissionKey(Data(repeating: 0x78, count: 32))
+        )
+        let service = SwanAccountPortalService(
+            accountDirectory: AdmissionPortalAccountDirectory(account: account, admission: admission),
+            factors: database,
+            mfa: runtime,
+            factorTokens: factorTokens,
+            sessions: sessions
+        )
+        let buildDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appending(path: "portal-assets-mfa-503-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: buildDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Data("<!doctype html><title>Swan</title>".utf8).write(to: buildDirectory.appending(path: "index.html"))
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: buildDirectory)
+        }
+        let configuration = try SwanAccountPortalConfiguration(
+            publicOrigin: URL(string: "https://accounts.example")!,
+            staticDirectory: buildDirectory
+        )
+        let router = Router(context: SwanHTTPRequestContext.self)
+        SwanAccountPortalHTTP(configuration: configuration, sessions: sessions, service: service)
+            .register(on: router)
+        let app = Application(router: router)
+        var mutableHeaders = HTTPFields()
+        mutableHeaders[.contentType] = "application/json"
+        mutableHeaders[HTTPField.Name("Origin")!] = "https://accounts.example"
+        mutableHeaders[HTTPField.Name("Sec-Fetch-Site")!] = "same-origin"
+        mutableHeaders[HTTPField.Name("X-Swan-CSRF")!] = issued.csrfValue
+        mutableHeaders[.cookie] = "\(SwanManagementSessionRuntime.sessionCookieName)=\(issued.sessionValue); \(SwanManagementSessionRuntime.csrfCookieName)=\(issued.csrfValue)"
+        let headers = mutableHeaders
+
+        try await app.test(.router) { client in
+            for path in ["step-up", "factors/step-up", "factors/totp/verify"] {
+                try await client.execute(
+                    uri: "/account/api/\(path)",
+                    method: .post,
+                    headers: headers,
+                    body: ByteBuffer(string: #"{"kind":"totp","factorID":"totp-http","code":"000000"}"#)
+                ) { response in
+                    XCTAssertEqual(response.status, .serviceUnavailable, "expected 503 on \(path) when directPeer is nil")
+                    let responseBody = String(decoding: response.body.readableBytesView, as: UTF8.self)
+                    XCTAssertTrue(responseBody.contains("service_unavailable"), responseBody)
+                }
+            }
+        }
+    }
+
     private func makePortalRouter(policy: SignupPolicy = .closed) throws -> Router<SwanHTTPRequestContext> {
         let router = Router(context: SwanHTTPRequestContext.self)
         try makePortal(policy: policy).register(on: router)
@@ -1101,6 +1361,27 @@ private struct FixedPortalAccountDirectory: SwanAccountPortalAccountDirectory {
 
     func authenticateForLogin(handle: String, password: String, now: Date) async throws -> AccountLoginAuthenticationOutcome {
         .rejected
+    }
+}
+
+private struct AdmissionPortalAccountDirectory: SwanAccountPortalLoginAdmissionDirectory {
+    let account: AccountControlAccount
+    let admission: AccountLoginAdmissionService
+
+    func account(did: String) async throws -> AccountControlAccount? {
+        account.did == did ? account : nil
+    }
+
+    func resolve(handle: String) async throws -> AccountControlAccount? {
+        account.canonicalHandle == handle ? account : nil
+    }
+
+    func authenticateForLogin(handle: String, password: String, now: Date) async throws -> AccountLoginAuthenticationOutcome {
+        .rejected
+    }
+
+    func admitLogin(handle: String, directPeer: String, now: Date) async throws -> AccountLoginAdmissionDecision {
+        try await admission.admit(handle: handle, directPeer: directPeer, now: now)
     }
 }
 

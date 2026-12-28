@@ -7,15 +7,12 @@ import {
   isWebAuthnSupported,
   performPasskeyAssertion,
   performPasskeyRegistration,
-  uint8ArrayToBase64URL
 } from '../../../src/lib/webauthn';
 import type { WebAuthnChallenge } from '../../../src/lib/types';
 import {
   createMockPublicKeyCredential,
   mockWebAuthnCreate,
   mockWebAuthnGet,
-  mockWebAuthnError,
-  restoreWebAuthnMock,
   setupTestEnv,
   teardownTestEnv
 } from '../harness/test-env';

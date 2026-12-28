@@ -4,7 +4,6 @@ import { formatWebAuthnError, performPasskeyRegistration } from '../../../src/li
 import {
   createMockPublicKeyCredential,
   mockWebAuthnCreate,
-  mockWebAuthnError,
   setupTestEnv,
   teardownTestEnv
 } from '../harness/test-env';

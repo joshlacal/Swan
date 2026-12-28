@@ -4,10 +4,10 @@ name: Release image
 # architecture; an Apple Silicon Mac cannot build it, see
 # docs/execution-plans/2026-12-01-server-cicd.md in the Catbird+Petrel
 # workspace). A pull request only builds. A push to main also publishes the
-# image to GHCR by digest and attaches a signed build-provenance attestation,
-# so the production host can check that an image came from this workflow on
-# main before it runs it. Nothing here deploys: production pulls a chosen
-# digest itself.
+# image to GHCR by digest and attaches signed build-provenance and SPDX SBOM
+# attestations, so the production host can check that an image came from this
+# workflow on main before it runs it. Nothing here deploys: production pulls a
+# chosen digest itself.
 
 on:
   pull_request:
@@ -26,8 +26,31 @@ env:
   IMAGE: ghcr.io/joshlacal/swan
 
 jobs:
+  npm-audit:
+    name: Audit npm dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Audit web dependencies
+        working-directory: web
+        run: npm audit --audit-level=high
+
+      - name: Audit browser CSS tooling dependencies
+        working-directory: Scripts/browser-css-tooling
+        run: npm audit --audit-level=high
+
+      - name: Audit upstream scope goldens dependencies
+        working-directory: Scripts/upstream-scope-goldens
+        run: npm audit --audit-level=high
+
   build:
     name: Build (no publish)
+    needs: npm-audit
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -56,6 +79,7 @@ jobs:
 
   publish:
     name: Build, publish and attest
+    needs: npm-audit
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -108,6 +132,24 @@ jobs:
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: release/swan.spdx.json
+          upload-artifact: false
+
+      - name: Attest SPDX SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: release/swan.spdx.json
           push-to-registry: true
 
       - name: Write release manifest

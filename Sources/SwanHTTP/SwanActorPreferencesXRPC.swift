@@ -17,6 +17,13 @@ import SwanStorage
 /// that fails an oversized write.
 public enum SwanActorPreferencesXRPC {
     public static let maximumPreferencesJSONBytes = 1_048_576
+    /// Upstream Bluesky PDS checks `app.bsky.actor.{get,put}Preferences`
+    /// against the configured AppView's `did#serviceId` (via `computeProxyTo`)
+    /// because `app.bsky.authFullApp` declares `inheritAud: true` and static
+    /// OAuth clients expand granular scopes against the AppView DID rather
+    /// than each user's PDS DID.
+    public static let defaultAppViewDID = "did:web:api.bsky.app"
+    public static let defaultAppViewServiceFragment = "bsky_appview"
 }
 
 /// Narrow OAuth boundary for the two `app.bsky.actor` preferences routes.
@@ -73,15 +80,21 @@ private enum ActorPreferencesXRPCFailure: Error {
 public struct SwanActorPreferencesXRPCServer: Sendable {
     let authorizer: any SwanActorPreferencesResourceAuthorizing
     let store: any ActorPreferencesStore
+    let appViewDID: String
+    let appViewServiceFragment: String
     let migrationLegacySessions: DurableLegacySessionService?
 
     public init(
         authorizer: any SwanActorPreferencesResourceAuthorizing,
         store: any ActorPreferencesStore,
+        appViewDID: String = SwanActorPreferencesXRPC.defaultAppViewDID,
+        appViewServiceFragment: String = SwanActorPreferencesXRPC.defaultAppViewServiceFragment,
         migrationLegacySessions: DurableLegacySessionService? = nil
     ) {
         self.authorizer = authorizer
         self.store = store
+        self.appViewDID = appViewDID
+        self.appViewServiceFragment = appViewServiceFragment
         self.migrationLegacySessions = migrationLegacySessions
     }
 
@@ -93,6 +106,8 @@ public struct SwanActorPreferencesXRPCServer: Sendable {
             on: router,
             authorizer: authorizer,
             store: store,
+            appViewDID: appViewDID,
+            appViewServiceFragment: appViewServiceFragment,
             migrationLegacySessions: migrationLegacySessions
         )
     }
@@ -110,6 +125,8 @@ public struct SwanActorPreferencesXRPCServer: Sendable {
             on: router,
             authorizer: authorizer,
             store: store,
+            appViewDID: appViewDID,
+            appViewServiceFragment: appViewServiceFragment,
             requestBodyAdmission: requestBodyAdmission,
             migrationLegacySessions: overrideMigrationSessions ?? migrationLegacySessions
         )
@@ -125,12 +142,16 @@ public func registerSwanActorPreferencesXRPC(
     on router: Router<SwanHTTPRequestContext>,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
     store: any ActorPreferencesStore,
+    appViewDID: String = SwanActorPreferencesXRPC.defaultAppViewDID,
+    appViewServiceFragment: String = SwanActorPreferencesXRPC.defaultAppViewServiceFragment,
     migrationLegacySessions: DurableLegacySessionService? = nil
 ) {
     registerSwanActorPreferencesXRPC(
         on: router,
         authorizer: authorizer,
         store: store,
+        appViewDID: appViewDID,
+        appViewServiceFragment: appViewServiceFragment,
         requestBodyAdmission: .init(
             admission: .processShared,
             policy: .productionDefault
@@ -143,6 +164,8 @@ func registerSwanActorPreferencesXRPC(
     on router: Router<SwanHTTPRequestContext>,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
     store: any ActorPreferencesStore,
+    appViewDID: String = SwanActorPreferencesXRPC.defaultAppViewDID,
+    appViewServiceFragment: String = SwanActorPreferencesXRPC.defaultAppViewServiceFragment,
     requestBodyAdmission: SwanRequestBodyAdmissionConfiguration,
     migrationLegacySessions: DurableLegacySessionService? = nil
 ) {
@@ -155,6 +178,8 @@ func registerSwanActorPreferencesXRPC(
             context: context,
             authorizer: authorizer,
             store: store,
+            appViewDID: appViewDID,
+            appViewServiceFragment: appViewServiceFragment,
             migrationLegacySessions: migrationLegacySessions
         )
     }
@@ -164,6 +189,8 @@ func registerSwanActorPreferencesXRPC(
             context: context,
             authorizer: authorizer,
             store: store,
+            appViewDID: appViewDID,
+            appViewServiceFragment: appViewServiceFragment,
             requestBodyAdmission: requestBodyAdmission,
             migrationLegacySessions: migrationLegacySessions
         )
@@ -189,15 +216,23 @@ private func handleGetActorPreferences(
     context: SwanHTTPRequestContext,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
     store: any ActorPreferencesStore,
+    appViewDID: String,
+    appViewServiceFragment: String,
     migrationLegacySessions: DurableLegacySessionService?
 ) async -> Response {
-    let path = "/xrpc/\(AppBskyActorGetPreferences.typeIdentifier)"
+    let lxm = AppBskyActorGetPreferences.typeIdentifier
+    let path = "/xrpc/\(lxm)"
     let now = Date()
     var isOAuthDPoP = false
     do {
         guard request.uri.query?.isEmpty ?? true else {
             throw ActorPreferencesXRPCFailure.invalidRequest
         }
+        let scopeAudience = try actorPreferencesScopeAudience(
+            for: request,
+            appViewDID: appViewDID,
+            appViewServiceFragment: appViewServiceFragment
+        )
         let authorized = try await authorizedActorPreferencesSubject(
             request,
             method: "GET",
@@ -207,7 +242,19 @@ private func handleGetActorPreferences(
             now: now
         )
         isOAuthDPoP = authorized.isOAuth
-        let stored = try await store.actorPreferences(did: authorized.subject)
+        try enforcingScope(
+            route: path,
+            logger: context.logger,
+            denial: ActorPreferencesXRPCFailure.unauthorized
+        ) {
+            try authorized.principal.permissions.requireRPC(
+                .init(
+                    lxm: lxm,
+                    aud: scopeAudience
+                )
+            )
+        }
+        let stored = try await store.actorPreferences(did: authorized.principal.subject)
         // An account that has never written preferences is not broken: it
         // must resolve to an empty array with 200, never 404.
         let body = stored ?? Data(#"{"preferences":[]}"#.utf8)
@@ -234,10 +281,13 @@ private func handlePutActorPreferences(
     context: SwanHTTPRequestContext,
     authorizer: any SwanActorPreferencesResourceAuthorizing,
     store: any ActorPreferencesStore,
+    appViewDID: String,
+    appViewServiceFragment: String,
     requestBodyAdmission: SwanRequestBodyAdmissionConfiguration,
     migrationLegacySessions: DurableLegacySessionService?
 ) async -> Response {
-    let path = "/xrpc/\(AppBskyActorPutPreferences.typeIdentifier)"
+    let lxm = AppBskyActorPutPreferences.typeIdentifier
+    let path = "/xrpc/\(lxm)"
     let now = Date()
     var isOAuthDPoP = false
     do {
@@ -249,6 +299,22 @@ private func handlePutActorPreferences(
                 termination: context.jsonWriteBodyTermination
             )
             throw ActorPreferencesXRPCFailure.invalidRequest
+        }
+        let scopeAudience: String
+        do {
+            scopeAudience = try actorPreferencesScopeAudience(
+                for: request,
+                appViewDID: appViewDID,
+                appViewServiceFragment: appViewServiceFragment
+            )
+        } catch {
+            try await drainRejectedRequestBody(
+                request,
+                admission: requestBodyAdmission.admission,
+                policy: requestBodyAdmission.policy,
+                termination: context.jsonWriteBodyTermination
+            )
+            throw error
         }
         // Validate the body's shape before DPoP authorization, exactly like
         // the account-email routes: a malformed request must not consume the
@@ -267,6 +333,18 @@ private func handlePutActorPreferences(
             now: now
         )
         isOAuthDPoP = authorized.isOAuth
+        try enforcingScope(
+            route: path,
+            logger: context.logger,
+            denial: ActorPreferencesXRPCFailure.unauthorized
+        ) {
+            try authorized.principal.permissions.requireRPC(
+                .init(
+                    lxm: lxm,
+                    aud: scopeAudience
+                )
+            )
+        }
         // Always write under the authenticated subject. The request body
         // has no DID field at all in this lexicon, so there is nothing to
         // accidentally trust from the caller here.
@@ -274,9 +352,9 @@ private func handlePutActorPreferences(
             guard let migrationStore = store as? any InboundMigrationControlStore else {
                 throw ActorPreferencesXRPCFailure.unavailable
             }
-            try await migrationStore.setMigratingActorPreferences(did: authorized.subject, json: json)
+            try await migrationStore.setMigratingActorPreferences(did: authorized.principal.subject, json: json)
         } else {
-            try await store.setActorPreferences(did: authorized.subject, json: json)
+            try await store.setActorPreferences(did: authorized.principal.subject, json: json)
         }
         let result = actorPreferencesSuccess()
         guard isOAuthDPoP else { return result }
@@ -296,6 +374,50 @@ private func handlePutActorPreferences(
     }
 }
 
+private func actorPreferencesScopeAudience(
+    for request: Request,
+    appViewDID: String,
+    appViewServiceFragment: String
+) throws -> String {
+    let configuredAudience = appViewDID.contains("#")
+        ? appViewDID
+        : "\(appViewDID)#\(appViewServiceFragment)"
+    guard let name = HTTPField.Name("atproto-proxy") else {
+        return configuredAudience
+    }
+    let values = request.headers[values: name]
+    switch values.count {
+    case 0:
+        return configuredAudience
+    case 1:
+        let parts = values[0].split(separator: "#", omittingEmptySubsequences: false)
+        guard parts.count == 2 else {
+            throw ActorPreferencesXRPCFailure.invalidRequest
+        }
+        let did = String(parts[0])
+        let fragment = String(parts[1])
+        guard !did.isEmpty, !fragment.isEmpty,
+              did.hasPrefix("did:"), did.utf8.count <= 2_048, fragment.utf8.count <= 512,
+              did.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7F }),
+              fragment.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7F })
+        else {
+            throw ActorPreferencesXRPCFailure.invalidRequest
+        }
+        let requestedAudience = "\(did)#\(fragment)"
+        // Swan never proxies `app.bsky.actor.{get,put}Preferences` to a
+        // third-party service (see `SwanXRPCProxyRouter.deniedMethods`):
+        // serving local PDS preferences under an unrelated `atproto-proxy`
+        // audience would both misroute the request and allow a token scoped
+        // only to another service to reach Bluesky PDS preferences.
+        guard requestedAudience == configuredAudience else {
+            throw ActorPreferencesXRPCFailure.invalidRequest
+        }
+        return configuredAudience
+    default:
+        throw ActorPreferencesXRPCFailure.invalidRequest
+    }
+}
+
 private func authorizedActorPreferencesSubject(
     _ request: Request,
     method: String,
@@ -303,7 +425,7 @@ private func authorizedActorPreferencesSubject(
     authorizer: any SwanActorPreferencesResourceAuthorizing,
     migrationLegacySessions: DurableLegacySessionService?,
     now: Date
-) async throws -> (subject: String, isOAuth: Bool, isDeactivatedMigration: Bool) {
+) async throws -> (principal: AuthorizedPrincipal, isOAuth: Bool, isDeactivatedMigration: Bool) {
     if let migrationLegacySessions,
        let authHeader = request.headers[values: .authorization].first,
        request.headers[values: .authorization].count == 1 {
@@ -318,7 +440,10 @@ private func authorizedActorPreferencesSubject(
                     throw ActorPreferencesXRPCFailure.unauthorized
                 }
                 return (
-                    subject: principal.did,
+                    principal: AuthorizedPrincipal(
+                        subject: principal.did,
+                        permissions: principal.permissions
+                    ),
                     isOAuth: false,
                     isDeactivatedMigration: principal.status == .deactivated
                 )
@@ -353,12 +478,10 @@ private func authorizedActorPreferencesSubject(
     // subject is taken from the authenticated context — never from the request
     // — so an admitted session can only reach its own row.
     //
-    // `assertRpc({aud, lxm})` — upstream's `actor/getPreferences.ts:22` and
-    // `putPreferences.ts:22` — is STILL NOT PORTED here, and the `rpc:` family
-    // now being wired elsewhere does not port it: this route has no service
-    // audience plumbed to assert against, and `RpcPermission.matches` compares
-    // `aud` exactly. Porting it means threading the service DID in, not
-    // reusing the pipethrough's. Base scope only until then.
+    // Both `.accountOAuth` and `.accountLegacySession` (as well as the
+    // migration legacy path above) return their parsed permissions so the
+    // caller enforces `requireRPC` via `enforcingScope` immediately after this
+    // single authorization call.
     let subject: String
     let permissions: SwanScopePermissions
     let isOAuth: Bool
@@ -377,7 +500,11 @@ private func authorizedActorPreferencesSubject(
     guard permissions.hasBaseATProtocolScope else {
         throw ActorPreferencesXRPCFailure.unauthorized
     }
-    return (subject, isOAuth, false)
+    return (
+        principal: AuthorizedPrincipal(subject: subject, permissions: permissions),
+        isOAuth: isOAuth,
+        isDeactivatedMigration: false
+    )
 }
 
 /// Collects the PUT body under the shared admission policy and validates
