@@ -19,7 +19,12 @@ final class SpacePolicyOctober29Tests: XCTestCase {
     private var space: SpaceURI!
     private let owner = AuthorizationContext.accountOAuthForTesting(
         subject: SpacePolicyOctober29Tests.alice,
-        scopes: ["atproto"]
+        scopes: [
+            "space:*?authority=*&skey=*&action=read_self",
+            "space:*?authority=*&skey=*&manage=create",
+            "space:*?authority=*&skey=*&manage=update",
+            "space:*?authority=*&skey=*&manage=delete",
+        ]
     )
 
     override func setUpWithError() throws {

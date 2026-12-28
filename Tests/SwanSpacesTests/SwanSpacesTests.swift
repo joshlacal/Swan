@@ -1413,7 +1413,11 @@ final class SwanSpacesTests: XCTestCase {
         )
         let ownerAuthorization = AuthorizationContext.accountOAuthForTesting(
             subject: bob,
-            scopes: ["atproto"]
+            scopes: [
+                "space:\(space.spaceType)?authority=\(space.authority)&skey=\(space.skey)&manage=create",
+                "space:\(space.spaceType)?authority=\(space.authority)&skey=\(space.skey)&manage=delete",
+                "space:\(space.spaceType)?authority=\(space.authority)&skey=\(space.skey)&action=read_self",
+            ]
         )
         _ = try await bobAuthority.create(
             space: space,
@@ -1800,5 +1804,131 @@ final class LegacySessionSpaceDenialTests: XCTestCase {
                 operation: .create
             )
         )
+    }
+
+    func testBareAtprotoDoesNotAuthorizeSpaceDescriptionReadOrManagement() throws {
+        let targetSpace = try space()
+        let bareAtproto = AuthorizationContext.accountOAuthForTesting(
+            subject: author,
+            scopes: ["atproto"]
+        )
+        let transitionGeneric = AuthorizationContext.accountOAuthForTesting(
+            subject: author,
+            scopes: ["atproto", "transition:generic"]
+        )
+
+        for auth in [bareAtproto, transitionGeneric] {
+            XCTAssertThrowsError(
+                try SpaceAuthorizationPolicy.requireSpaceDescriptionRead(
+                    space: targetSpace,
+                    authorization: auth
+                )
+            ) { error in
+                guard case SwanError.unauthorized = error else {
+                    XCTFail("expected SwanError.unauthorized, got \(error)")
+                    return
+                }
+            }
+            for operation in [
+                SimpleSpaceManagementOperation.create,
+                .update,
+                .delete,
+            ] {
+                XCTAssertThrowsError(
+                    try SpaceAuthorizationPolicy.requireManagement(
+                        space: targetSpace,
+                        authorization: auth,
+                        operation: operation
+                    )
+                ) { error in
+                    guard case SwanError.unauthorized = error else {
+                        XCTFail("expected SwanError.unauthorized for \(operation), got \(error)")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    func testExplicitSpaceScopesAuthorizeDescriptionReadAndManagementForOwnerOnly() throws {
+        let targetSpace = try space()
+        let foreign = "did:plc:bob"
+
+        for readScope in [
+            "space:\(targetSpace.spaceType)?authority=\(targetSpace.authority)&skey=\(targetSpace.skey)&action=read_self",
+            "space:\(targetSpace.spaceType)?authority=\(targetSpace.authority)&skey=\(targetSpace.skey)&action=read",
+        ] {
+            XCTAssertNoThrow(
+                try SpaceAuthorizationPolicy.requireSpaceDescriptionRead(
+                    space: targetSpace,
+                    authorization: .accountOAuthForTesting(subject: author, scopes: [readScope])
+                )
+            )
+            XCTAssertThrowsError(
+                try SpaceAuthorizationPolicy.requireSpaceDescriptionRead(
+                    space: targetSpace,
+                    authorization: .accountOAuthForTesting(subject: foreign, scopes: [readScope])
+                )
+            )
+        }
+
+        let manageCases: [(SimpleSpaceManagementOperation, String)] = [
+            (.create, "create"),
+            (.update, "update"),
+            (.delete, "delete"),
+        ]
+        for (operation, verb) in manageCases {
+            let scope = "space:\(targetSpace.spaceType)?authority=\(targetSpace.authority)&skey=\(targetSpace.skey)&manage=\(verb)"
+            XCTAssertNoThrow(
+                try SpaceAuthorizationPolicy.requireManagement(
+                    space: targetSpace,
+                    authorization: .accountOAuthForTesting(subject: author, scopes: [scope]),
+                    operation: operation
+                )
+            )
+            XCTAssertThrowsError(
+                try SpaceAuthorizationPolicy.requireManagement(
+                    space: targetSpace,
+                    authorization: .accountOAuthForTesting(subject: foreign, scopes: [scope]),
+                    operation: operation
+                )
+            )
+        }
+    }
+
+    func testAccountManagementAndLegacySessionsAreRefusedDescriptionReadAndManagement() throws {
+        let targetSpace = try space()
+        let allSpaceScopes: Set<String> = [
+            "atproto",
+            "space:*?authority=*&skey=*&action=read_self",
+            "space:*?authority=*&skey=*&manage=create",
+            "space:*?authority=*&skey=*&manage=update",
+            "space:*?authority=*&skey=*&manage=delete",
+        ]
+        let rejectedContexts: [AuthorizationContext] = [
+            .accountManagement(
+                subject: author,
+                sessionID: try ManagementSessionID(rawValue: "management-0000000000000000000000"),
+                strength: .password
+            ),
+            .accountLegacySessionForTesting(subject: author, scopes: allSpaceScopes),
+        ]
+        for auth in rejectedContexts {
+            XCTAssertThrowsError(
+                try SpaceAuthorizationPolicy.requireSpaceDescriptionRead(
+                    space: targetSpace,
+                    authorization: auth
+                )
+            )
+            for operation in [SimpleSpaceManagementOperation.create, .update, .delete] {
+                XCTAssertThrowsError(
+                    try SpaceAuthorizationPolicy.requireManagement(
+                        space: targetSpace,
+                        authorization: auth,
+                        operation: operation
+                    )
+                )
+            }
+        }
     }
 }

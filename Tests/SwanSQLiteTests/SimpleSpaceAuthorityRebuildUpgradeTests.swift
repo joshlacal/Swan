@@ -23,7 +23,12 @@ final class SimpleSpaceAuthorityRebuildUpgradeTests: XCTestCase {
     private var managedSpace: SpaceURI!
     private let owner = AuthorizationContext.accountOAuthForTesting(
         subject: SimpleSpaceAuthorityRebuildUpgradeTests.alice,
-        scopes: ["atproto"]
+        scopes: [
+            "space:*?authority=*&skey=*&action=read_self",
+            "space:*?authority=*&skey=*&manage=create",
+            "space:*?authority=*&skey=*&manage=update",
+            "space:*?authority=*&skey=*&manage=delete",
+        ]
     )
 
     override func setUpWithError() throws {

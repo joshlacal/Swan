@@ -76,6 +76,47 @@ final class GetSpaceHTTPTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testGetSpaceRejectsBareAtprotoTokenForAuthorityOwner() async throws {
+        let fixture = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        do {
+            let server = try makeServer(fixture: fixture)
+            let bareToken = try await issueToken(
+                runtime: fixture.runtime,
+                subject: Self.authority,
+                scopes: ["atproto"]
+            )
+            let now = Date()
+            let proof = try issueProof(
+                material: bareToken,
+                nonce: fixture.runtime.dpopNonceService.issue(now: now),
+                jti: "get-space-bare-atproto",
+                now: now
+            )
+            let headers = authorizationHeaders(token: bareToken.token, proof: proof)
+            let encodedSpace = percentEncode(fixture.space.rawValue)
+
+            let app = server.buildApplication(logger: Logger(label: "GetSpaceHTTPTests.bareAtproto"))
+            try await app.test(.router) { client in
+                try await client.execute(
+                    uri: "\(Self.path)?space=\(encodedSpace)",
+                    method: .get,
+                    headers: headers
+                ) { response in
+                    XCTAssertEqual(response.status, .unauthorized)
+                    self.assertNoStore(response)
+                    XCTAssertEqual(try self.errorCode(response.body), "Unauthorized")
+                }
+            }
+            try await fixture.directory.close()
+            try await fixture.control.close()
+        } catch {
+            try? await fixture.directory.close()
+            try? await fixture.control.close()
+            throw error
+        }
+    }
+
     func testGetSpaceRejectsMalformedQueriesBeforeAuthentication() async throws {
         let fixture = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -451,7 +492,11 @@ final class GetSpaceHTTPTests: XCTestCase, @unchecked Sendable {
             )
             let authorization: AuthorizationContext = .accountOAuthForTesting(
                 subject: Self.authority,
-                scopes: ["atproto"]
+                scopes: [
+                    "space:*?authority=*&skey=*&manage=create",
+                    "space:*?authority=*&skey=*&manage=update",
+                    "space:*?authority=*&skey=*&manage=delete",
+                ]
             )
             _ = try await authority.create(
                 space: space,
@@ -483,7 +528,11 @@ final class GetSpaceHTTPTests: XCTestCase, @unchecked Sendable {
         try await database.close()
     }
 
-    private func issueToken(runtime: SwanOAuthRuntime, subject: String) async throws -> TokenMaterial {
+    private func issueToken(
+        runtime: SwanOAuthRuntime,
+        subject: String,
+        scopes: Set<String> = ["atproto", "space:*?authority=*&skey=*&action=read_self"]
+    ) async throws -> TokenMaterial {
         let key = P256.Signing.PrivateKey()
         let jwk = try makeJWK(key)
         let now = Date()
@@ -495,13 +544,13 @@ final class GetSpaceHTTPTests: XCTestCase, @unchecked Sendable {
                     redirectURIs: [URL(string: "https://client.example/callback")!],
                     grantTypes: ["authorization_code", "refresh_token"],
                     responseTypes: ["code"],
-                    scopes: ["atproto"],
+                    scopes: scopes.union(["atproto"]),
                     dpopBoundAccessTokens: true
                 ),
                 keySet: nil
             ),
             redirectURI: URL(string: "https://client.example/callback")!,
-            scopes: ["atproto"],
+            scopes: scopes,
             dpopProof: OAuthValidatedDPoPProof(
                 keyThumbprint: jwk.thumbprint(),
                 jwtID: "get-space-issue-\(UUID().uuidString)",
@@ -525,6 +574,15 @@ final class GetSpaceHTTPTests: XCTestCase, @unchecked Sendable {
         } else {
             TokenMaterial(token: fixture.otherToken, key: fixture.otherKey, jwk: fixture.otherJWK)
         }
+        return try issueProof(material: material, nonce: nonce, jti: jti, now: now)
+    }
+
+    private func issueProof(
+        material: TokenMaterial,
+        nonce: String,
+        jti: String,
+        now: Date
+    ) throws -> String {
         struct Header: Encodable {
             let alg = "ES256"
             let typ = OAuthDPoPProofValidator.proofType

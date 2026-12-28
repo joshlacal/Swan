@@ -119,7 +119,7 @@ final class SpaceRevisionHTTPTests: XCTestCase, @unchecked Sendable {
                     from: fixture.space,
                     authorization: .accountOAuthForTesting(
                         subject: self.authority,
-                        scopes: ["atproto"]
+                        scopes: ["space:*?authority=*&skey=*&manage=update"]
                     )
                 )
                 try await client.execute(
@@ -369,7 +369,15 @@ private struct SpaceRevisionHTTPFixture {
             ))
             let space = try SpaceURI(authority: authority, spaceType: "app.bsky.bookmarks", skey: "sequenced")
             let database = try await SQLiteAccountDatabase(dataDirectory: root, did: authority)
-            let owner = AuthorizationContext.accountOAuthForTesting(subject: authority, scopes: ["atproto"])
+            let owner = AuthorizationContext.accountOAuthForTesting(
+                subject: authority,
+                scopes: [
+                    "space:*?authority=*&skey=*&action=read_self",
+                    "space:*?authority=*&skey=*&manage=create",
+                    "space:*?authority=*&skey=*&manage=update",
+                    "space:*?authority=*&skey=*&manage=delete",
+                ]
+            )
             let lifecycle = DurableSimpleSpaceAuthority(lifecycleDatabase: database)
             _ = try await lifecycle.create(
                 space: space,

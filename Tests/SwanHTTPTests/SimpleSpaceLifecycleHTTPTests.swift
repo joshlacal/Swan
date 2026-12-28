@@ -646,7 +646,11 @@ final class SimpleSpaceLifecycleHTTPTests: XCTestCase, @unchecked Sendable {
             // Deactivation revokes the entire OAuth family. Reactivation
             // therefore requires a fresh authorization grant before the
             // request can reach the preopened-database availability check.
-            let reactivated = try await issueToken(fixture.runtime, subject: Self.alice, scopes: ["atproto"])
+            let reactivated = try await issueToken(
+                fixture.runtime,
+                subject: Self.alice,
+                scopes: ["atproto", "space:*?authority=*&skey=*&manage=create"]
+            )
             try FileManager.default.removeItem(at: SQLiteLayout.accountDatabase(in: fixture.root, did: Self.alice))
             try await app.test(.router) { client in
                 try await client.execute(uri: Self.createPath, method: .post, headers: try self.postHeaders(reactivated, fixture: fixture, path: Self.createPath, jti: "missing-db"), body: ByteBuffer(string: create)) { response in
@@ -709,6 +713,124 @@ final class SimpleSpaceLifecycleHTTPTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testBareAtprotoTokenIsRejectedAcrossAllSimpleSpaceLifecycleEndpoints() async throws {
+        let fixture = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        do {
+            let bareAlice = try await issueToken(fixture.runtime, subject: Self.alice, scopes: ["atproto"])
+            let app = try makeServer(fixture).buildApplication(logger: Logger(label: "SimpleSpaceLifecycleHTTPTests.bareAtproto"))
+            let createBody = #"{"spaceType":"\#(Self.type)","policy":{"$type":"com.atproto.memberspace.policy"}}"#
+            try await app.test(.router) { client in
+                // 1. Bare atproto cannot createSpace
+                try await client.execute(
+                    uri: Self.createPath,
+                    method: .post,
+                    headers: try self.postHeaders(bareAlice, fixture: fixture, path: Self.createPath, jti: "bare-create"),
+                    body: ByteBuffer(string: createBody)
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    XCTAssertEqual(try self.errorCode(response.body), "NotAuthorized")
+                }
+
+                // Create space with explicit space: scopes so we can test all remaining endpoints
+                var uri = ""
+                try await client.execute(
+                    uri: Self.createPath,
+                    method: .post,
+                    headers: try self.postHeaders(fixture, path: Self.createPath, jti: "scoped-create"),
+                    body: ByteBuffer(string: createBody)
+                ) { response in
+                    XCTAssertEqual(response.status, .ok)
+                    uri = try XCTUnwrap((try self.jsonObject(response.body))["space"] as? String)
+                }
+
+                // 2. Bare atproto cannot getSpace
+                try await client.execute(
+                    uri: "\(Self.getPath)?space=\(self.percentEncode(uri))",
+                    method: .get,
+                    headers: try self.getHeaders(bareAlice, fixture: fixture, path: Self.getPath, jti: "bare-get")
+                ) { response in
+                    XCTAssertEqual(response.status, .unauthorized)
+                    XCTAssertEqual(try self.errorCode(response.body), "Unauthorized")
+                }
+
+                // 3. Bare atproto cannot listMembers
+                try await client.execute(
+                    uri: "\(Self.listPath)?space=\(self.percentEncode(uri))",
+                    method: .get,
+                    headers: try self.getHeaders(bareAlice, fixture: fixture, path: Self.listPath, jti: "bare-list")
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    XCTAssertEqual(try self.errorCode(response.body), "NotAuthorized")
+                }
+
+                // 4. Bare atproto cannot updateSpace
+                let updateBody = #"{"space":"\#(uri)","policy":{"$type":"com.atproto.memberspace.policy","publicRead":true}}"#
+                try await client.execute(
+                    uri: Self.updatePath,
+                    method: .post,
+                    headers: try self.postHeaders(bareAlice, fixture: fixture, path: Self.updatePath, jti: "bare-update"),
+                    body: ByteBuffer(string: updateBody)
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    XCTAssertEqual(try self.errorCode(response.body), "NotAuthorized")
+                }
+
+                // 5. Bare atproto cannot putMembers
+                let putBody = #"{"space":"\#(uri)","members":[{"did":"\#(Self.bob)","read":true,"write":false}]}"#
+                try await client.execute(
+                    uri: Self.putPath,
+                    method: .post,
+                    headers: try self.postHeaders(bareAlice, fixture: fixture, path: Self.putPath, jti: "bare-put"),
+                    body: ByteBuffer(string: putBody)
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    XCTAssertEqual(try self.errorCode(response.body), "NotAuthorized")
+                }
+
+                // 6. Bare atproto cannot removeMembers
+                let removeBody = #"{"space":"\#(uri)","dids":["\#(Self.bob)"]}"#
+                try await client.execute(
+                    uri: Self.removePath,
+                    method: .post,
+                    headers: try self.postHeaders(bareAlice, fixture: fixture, path: Self.removePath, jti: "bare-remove"),
+                    body: ByteBuffer(string: removeBody)
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    XCTAssertEqual(try self.errorCode(response.body), "NotAuthorized")
+                }
+
+                // 7. Bare atproto cannot removeWriter
+                let removeWriterBody = #"{"space":"\#(uri)","repo":"\#(Self.bob)"}"#
+                try await client.execute(
+                    uri: Self.removeWriterPath,
+                    method: .post,
+                    headers: try self.postHeaders(bareAlice, fixture: fixture, path: Self.removeWriterPath, jti: "bare-remove-writer"),
+                    body: ByteBuffer(string: removeWriterBody)
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    XCTAssertEqual(try self.errorCode(response.body), "NotAuthorized")
+                }
+
+                // 8. Bare atproto cannot deleteSpace
+                let deleteBody = #"{"space":"\#(uri)"}"#
+                try await client.execute(
+                    uri: Self.deletePath,
+                    method: .post,
+                    headers: try self.postHeaders(bareAlice, fixture: fixture, path: Self.deletePath, jti: "bare-delete"),
+                    body: ByteBuffer(string: deleteBody)
+                ) { response in
+                    XCTAssertEqual(response.status, .badRequest)
+                    XCTAssertEqual(try self.errorCode(response.body), "NotAuthorized")
+                }
+            }
+            try await close(fixture)
+        } catch {
+            try? await close(fixture)
+            throw error
+        }
+    }
+
 
     private func makeFixture() async throws -> SimpleSpaceFixture {
         let root = FileManager.default.temporaryDirectory.appending(path: "SimpleSpaceLifecycleHTTPTests-\(UUID().uuidString)")
@@ -726,8 +848,15 @@ final class SimpleSpaceLifecycleHTTPTests: XCTestCase, @unchecked Sendable {
                 publicIdentityVerifier: nil
             )
             let runtime = try SwanOAuthRuntime(controlStore: control, serverKey: Data(repeating: 0x5A, count: 32))
-            let alice = try await issueToken(runtime, subject: Self.alice, scopes: ["atproto"])
-            let bob = try await issueToken(runtime, subject: Self.bob, scopes: ["atproto"])
+            let fullSpaceScopes: Set<String> = [
+                "atproto",
+                "space:*?authority=*&skey=*&action=read_self",
+                "space:*?authority=*&skey=*&manage=create",
+                "space:*?authority=*&skey=*&manage=update",
+                "space:*?authority=*&skey=*&manage=delete",
+            ]
+            let alice = try await issueToken(runtime, subject: Self.alice, scopes: fullSpaceScopes)
+            let bob = try await issueToken(runtime, subject: Self.bob, scopes: fullSpaceScopes)
             return .init(root: root, control: control, directory: directory, runtime: runtime, alice: alice, bob: bob)
         } catch {
             try? await control.close()

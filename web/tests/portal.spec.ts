@@ -262,7 +262,9 @@ test.describe('account settings using fixture snapshots', () => {
     await expect(next).toHaveCount(0);
     await expect(others).toBeDisabled();
     await expect(result).toBeFocused();
-    await expect(result).toHaveText('All other sessions were signed out.');
+    await expect(result).toHaveText(
+      'All other management and legacy sessions were signed out. Connected OAuth apps are managed in Connected apps.'
+    );
     await expect(page.getByText('This session')).toBeVisible();
   });
 

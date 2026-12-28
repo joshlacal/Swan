@@ -7953,9 +7953,8 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         try requireAuthorityAccount(space: space)
         return try await withReadConnectionGate {
             try await readTransaction {
-                // The live `simplespace.getSpace` read contract: authority
-                // OAuth with read_self (ambient `atproto` bypass included) or
-                // a space credential bound to this exact space — not the
+                // The live `space.getSpace` read contract: authority OAuth with
+                // an explicit `space:` read or `read_self` scope — not the
                 // management verbs, which stay on the mutation paths.
                 try SpaceAuthorizationPolicy.requireSpaceDescriptionRead(
                     space: space,

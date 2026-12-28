@@ -59,7 +59,7 @@
       const result = await api.changePassword(currentPassword, newPassword);
       currentPassword = newPassword = confirmPassword = '';
       if (result.message === 'Password changed') {
-        toasts.success('Password changed. Other account sessions were signed out.');
+        toasts.success('Password changed. Other sessions and connected apps were signed out.');
       } else {
         toasts.warning(result.message);
       }
