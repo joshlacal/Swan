@@ -134,6 +134,9 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
+      - name: Create the release output directory
+        run: mkdir -p release
+
       - name: Generate SPDX SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -156,7 +159,6 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          mkdir -p release
           jq -n \
             --arg service swan \
             --arg repository "$GITHUB_REPOSITORY" \
