@@ -353,6 +353,124 @@ final class PermissionedRecordReadHTTPTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testByteLimitedRecordPageStillReturnsAContinuationCursor() async throws {
+        let fixture = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        do {
+            // Five values exceed the four MiB read budget, even when the
+            // response omits values. Every stored CID must still be verified.
+            let database = try await SQLiteAccountDatabase(dataDirectory: fixture.root, did: Self.alice)
+            do {
+                let value = try DAGCBOR.encodeValue(OrderedCBORMap(entries: [
+                    (key: "text", value: String(repeating: "x", count: 850 * 1024))
+                ]))
+                let cid = try CID.fromDAGCBOR(value).string
+                for index in 0..<5 {
+                    let uri = try SpaceRecordURI(
+                        space: fixture.space, author: Self.alice,
+                        collection: Self.collection, rkey: "z-\(index)"
+                    )
+                    _ = try await database.apply(
+                        space: fixture.space, author: Self.alice, expectedRevision: UInt64(3 + index),
+                        requestID: UUID(), wireRevision: try tid(3 + index),
+                        writes: [.create(uri: uri, value: value, cid: cid)]
+                    )
+                }
+                try await database.close()
+            } catch {
+                try? await database.close()
+                throw error
+            }
+
+            let app = try makeServer(fixture).buildApplication(
+                logger: Logger(label: "PermissionedRecordReadHTTPTests.byteBudget")
+            )
+            try await app.test(.live) { client in
+                var cursor: String?
+                var keys: [String] = []
+                // Short first page, then exactly three records, then the
+                // terminal empty page used by the existing count-limit rule.
+                for (index, limit) in [10, 3, 3].enumerated() {
+                    let response = try await client.execute(
+                        uri: self.listURI(
+                            fixture, collection: Self.collection, limit: limit,
+                            cursor: cursor, excludeValues: index != 1
+                        ),
+                        method: .get,
+                        headers: try self.signedHeaders(
+                            fixture, subject: Self.alice, path: Self.listPath,
+                            jti: "list-byte-budget-\(index)"
+                        )
+                    )
+                    XCTAssertEqual(response.status, .ok)
+                    let body = try self.jsonObject(response.body)
+                    let records = try XCTUnwrap(body["records"] as? [[String: Any]])
+                    XCTAssertEqual(records.count, [4, 3, 0][index])
+                    if index == 1 {
+                        XCTAssertTrue(records.allSatisfy { $0["value"] != nil })
+                    } else {
+                        XCTAssertTrue(records.allSatisfy { $0["value"] == nil })
+                    }
+                    let pageKeys = try records.map { try XCTUnwrap($0["rkey"] as? String) }
+                    keys += pageKeys
+                    if let last = pageKeys.last {
+                        let next = try XCTUnwrap(body["cursor"] as? String)
+                        XCTAssertNotEqual(next, cursor)
+                        XCTAssertEqual(try SpaceRecordURI(next).rkey, last)
+                        cursor = next
+                    } else {
+                        XCTAssertNil(body["cursor"])
+                    }
+                }
+                XCTAssertEqual(keys, ["z-4", "z-3", "z-2", "z-1", "z-0", "second", "first"])
+            }
+            try await close(fixture)
+        } catch {
+            try? await close(fixture)
+            throw error
+        }
+    }
+
+    func testRecordPageRejectsARepeatedCursorOrRow() async throws {
+        let fixture = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        do {
+            let value = recordCBOR("first")
+            let record = SpaceRecord(
+                uri: fixture.recordURIs[0], value: value,
+                cid: try CID.fromDAGCBOR(value).string, revision: 1
+            )
+            // This directory only implements records(). Its default page
+            // must still be checked before publishing a continuation.
+            for (index, rows) in [[record], [record, record]].enumerated() {
+                let directory = FailingPermissionedWriteDirectory(
+                    barrier: PermissionedCanonicalWriteBarrier(), listedRecords: rows
+                )
+                let app = try makeServer(fixture, authenticatedDirectory: directory)
+                    .buildApplication(logger: Logger(label: "PermissionedRecordReadHTTPTests.repeated"))
+                try await app.test(.router) { client in
+                    let response = try await client.execute(
+                        uri: self.listURI(
+                            fixture, collection: Self.collection, limit: rows.count,
+                            cursor: index == 0 ? record.uri.rawValue : nil
+                        ),
+                        method: .get,
+                        headers: try self.signedHeaders(
+                            fixture, subject: Self.alice, path: Self.listPath,
+                            jti: "list-stalled-cursor-\(index)"
+                        )
+                    )
+                    XCTAssertEqual(response.status, .serviceUnavailable)
+                    XCTAssertNil(try self.jsonObject(response.body)["cursor"])
+                }
+            }
+            try await close(fixture)
+        } catch {
+            try? await close(fixture)
+            throw error
+        }
+    }
+
     func testReadSelfGrantsIgnoreCollectionsButCannotRevealOtherRepositoriesOrAuthorities() async throws {
         let fixture = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -1786,7 +1904,10 @@ private actor FailingPermissionedWriteDirectory:
     let barrier: PermissionedCanonicalWriteBarrier
     private(set) var domainCallCount = 0
 
-    init(barrier: PermissionedCanonicalWriteBarrier) {
+    private let listedRecords: [SpaceRecord]
+
+    init(barrier: PermissionedCanonicalWriteBarrier, listedRecords: [SpaceRecord] = []) {
+        self.listedRecords = listedRecords
         self.barrier = barrier
     }
 
@@ -1810,7 +1931,7 @@ private actor FailingPermissionedWriteDirectory:
         cursor: String?,
         reverse: Bool,
         authorization: AuthorizationContext
-    ) async throws -> [SpaceRecord] { [] }
+    ) async throws -> [SpaceRecord] { listedRecords }
 
     func repositoryBlobCIDs(
         space: SpaceURI,

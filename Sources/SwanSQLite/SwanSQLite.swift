@@ -7306,6 +7306,26 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         maximumAggregateRecordBytes: Int,
         authorization: AuthorizationContext? = nil
     ) async throws -> [PersistedSpaceRecord] {
+        try await boundedRepositoryRecordPage(
+            space: space, author: author, collection: collection,
+            cursorCollection: cursorCollection, cursorRKey: cursorRKey,
+            reverse: reverse, limit: limit,
+            maximumAggregateRecordBytes: maximumAggregateRecordBytes,
+            authorization: authorization
+        ).records
+    }
+
+    func boundedRepositoryRecordPage(
+        space: SpaceURI,
+        author: String,
+        collection: String?,
+        cursorCollection: String?,
+        cursorRKey: String?,
+        reverse: Bool,
+        limit: Int,
+        maximumAggregateRecordBytes: Int,
+        authorization: AuthorizationContext? = nil
+    ) async throws -> (records: [PersistedSpaceRecord], byteLimitReached: Bool) {
         try requireAccount(author)
         guard (1 ... 1_000).contains(limit),
               maximumAggregateRecordBytes > 0,
@@ -7406,7 +7426,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     aggregateBytes = next
                 }
 
-                guard !selected.isEmpty else { return [] }
+                guard !selected.isEmpty else { return ([], false) }
                 // Keep both queries in this read transaction. Only load values
                 // admitted by the byte budget, in one ordered read per page.
                 let values = try await readConnection.query(
@@ -7418,7 +7438,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                         "permissioned record page changed during snapshot"
                     )
                 }
-                return try zip(selected, values).map { item, row in
+                let records = try zip(selected, values).map { item, row in
                     let record = try decodeRecord(row, space: space, author: author)
                     guard record.uri == item.uri, record.value.count == item.valueBytes else {
                         throw SQLiteRepositoryError.corruptDatabase(
@@ -7427,6 +7447,7 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     }
                     return record
                 }
+                return (records, selected.count < rows.count)
             }
         }
     }
@@ -14147,6 +14168,19 @@ public actor DurableSpaceRepository {
         reverse: Bool,
         authorization: AuthorizationContext
     ) async throws -> [SpaceRecord] {
+        try await listRecordPage(
+            collection: collection, limit: limit, cursor: cursor,
+            reverse: reverse, authorization: authorization
+        ).records
+    }
+
+    func listRecordPage(
+        collection: String?,
+        limit: Int,
+        cursor: String?,
+        reverse: Bool,
+        authorization: AuthorizationContext
+    ) async throws -> AuthorizedSpaceRecordPage {
         guard (1 ... 1_000).contains(limit) else {
             throw SwanError.malformed("permissioned record page limit is invalid")
         }
@@ -14167,7 +14201,7 @@ public actor DurableSpaceRepository {
         try requireRead(uri: authorizationURI, authorization: authorization)
 
         let cursorKey = try cursor.map(parseListCursor)
-        let records = try await database.repositoryRecordPage(
+        let page = try await database.boundedRepositoryRecordPage(
             space: space,
             author: author,
             collection: collection,
@@ -14179,7 +14213,11 @@ public actor DurableSpaceRepository {
                 .maximumAggregateRecordBlockBytes,
             authorization: authorization
         )
-        return records.map(record(from:))
+        return AuthorizedSpaceRecordPage(
+            records: page.records.map(record(from:)),
+            limit: limit,
+            byteLimitReached: page.byteLimitReached
+        )
     }
 
     /// Builds a new, reader-specific commit envelope and complete CAR for each
