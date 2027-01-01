@@ -478,6 +478,21 @@ final class SwanPerformanceBenchmarksTests: XCTestCase {
                 XCTAssertEqual(page.last?.uri.rkey, "record-0000")
             }
             printResult(result)
+            let repository = try DurableSpaceRepository(database: database, space: space, author: author)
+            let authorization = AuthorizationContext.accountOAuthForTesting(
+                subject: author,
+                scopes: ["space:\(space.spaceType)?authority=\(author)&skey=self&action=read"]
+            )
+            let snapshot = try await measureAsyncBenchmark(
+                name: "Permissioned Space STAR snapshot • 150 × 4 KiB",
+                warmup: 2, iterations: 30, bytesPerOp: 150 * value.count
+            ) {
+                let prepared = try await repository.prepareSTARSnapshot(authorization: authorization)
+                let spool = try XCTUnwrap(prepared?.spool)
+                XCTAssertGreaterThan(spool.bodyByteCount, 150 * value.count)
+                spool.cleanup()
+            }
+            printResult(snapshot)
             try await database.close()
         } catch {
             try? await database.close()

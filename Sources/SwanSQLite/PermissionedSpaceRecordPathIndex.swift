@@ -1,5 +1,6 @@
 import Foundation
 import SQLiteNIO
+import SwanSpaces
 
 extension SQLiteAccountDatabase {
     /// Account-schema v26 (SWAN-SYNC-5): index the byte-ordered record path.
@@ -11,8 +12,13 @@ extension SQLiteAccountDatabase {
     /// byte order because '.' (0x2E) sorts before '/' (0x2F), so this query
     /// needs the v26 expression index to seek instead of sorting the whole
     /// repository into a temporary B-tree on every step.
+    ///
+    /// A value that fits in a single spool chunk can ride along with its
+    /// metadata. Larger values stay in SQLite for the bounded slice reader.
     static let repositorySTARNextRecordSQL = """
-        SELECT collection, rkey, cid, revision, length(value) AS value_byte_count
+        SELECT collection, rkey, cid, revision, length(value) AS value_byte_count,
+               CASE WHEN length(value) <= \(SpaceCARBodySpool.maximumChunkBytes)
+                    THEN value END AS value_chunk
         FROM permissioned_space_records
         WHERE space_uri = ? AND author_did = ?
           AND CAST(collection || '/' || rkey AS BLOB) > ?

@@ -6420,7 +6420,11 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     let prefix = try SpaceSTARCodec.framePrefix(path: path, valueByteCount: record.valueByteCount)
                     try reserveRepositoryCARBodyBytes(prefix.count + record.valueByteCount, currentByteCount: &totalBytes)
                     try writeCARSpoolData(prefix, to: body)
-                    try await streamAndValidateRepositoryCARValue(for: record, expectedCID: cid, to: body)
+                    let singleChunk = record.valueByteCount <= SpaceCARBodySpool.maximumChunkBytes
+                        ? try requiredBlob(row, "value_chunk") : nil
+                    try await streamAndValidateRepositoryCARValue(
+                        for: record, expectedCID: cid, to: body, singleChunk: singleChunk
+                    )
                     setHash.add(element: "\(path)/\(cid.string)")
                     cursor = pathBytes
                     count += 1
@@ -6892,10 +6896,23 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
     private func streamAndValidateRepositoryCARValue(
         for record: RepositoryCARRecordMetadata,
         expectedCID: CID,
-        to destination: FileHandle?
+        to destination: FileHandle?,
+        singleChunk: Data? = nil
     ) async throws {
         var hasher = SHA256()
         var offset = 0
+        if let singleChunk {
+            try Task.checkCancellation()
+            guard singleChunk.count == record.valueByteCount,
+                  singleChunk.count <= SpaceCARBodySpool.maximumChunkBytes else {
+                throw SQLiteRepositoryError.corruptDatabase("permissioned CAR record is truncated")
+            }
+            hasher.update(data: singleChunk)
+            if let destination {
+                try writeCARSpoolData(singleChunk, to: destination)
+            }
+            offset = singleChunk.count
+        }
         while offset < record.valueByteCount {
             try Task.checkCancellation()
             let chunkByteCount = min(
