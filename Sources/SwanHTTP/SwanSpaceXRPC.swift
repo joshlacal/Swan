@@ -862,6 +862,7 @@ private let authenticatedSpaceWriteMaximumOperations =
 
 enum AuthenticatedSpaceWriteFailure: Error {
     case invalidRequest
+    case recordAlreadyExists
     case invalidRepoFile
     case repoMismatch
     case spaceNotFound
@@ -1103,6 +1104,15 @@ private func applyWrite(
     } catch let error as SwanError {
         if case .conflict = error { throw AuthenticatedSpaceWriteFailure.conflict }
         if case .unauthorized = error { throw AuthenticatedSpaceWriteFailure.denied }
+        // The staged and transactional create checks use this same failure.
+        // Only createRecord and applyWrites declare RecordAlreadyExists.
+        if error == .malformed("cannot create an existing record"),
+           writes.contains(where: { write in
+               if case .create = write { return true }
+               return false
+           }) {
+            throw AuthenticatedSpaceWriteFailure.recordAlreadyExists
+        }
         if case .malformed = error { throw AuthenticatedSpaceWriteFailure.invalidRequest }
         throw AuthenticatedSpaceWriteFailure.unavailable
     } catch {
@@ -1298,6 +1308,7 @@ func authenticatedSpaceWriteResponse(
 ) -> Response {
     switch failure {
     case .invalidRequest: authenticatedSpaceWriteError(.badRequest, code: "InvalidRequest")
+    case .recordAlreadyExists: authenticatedSpaceWriteError(.badRequest, code: "RecordAlreadyExists")
     case .invalidRepoFile: authenticatedSpaceWriteError(.badRequest, code: "InvalidRepoFile")
     case .repoMismatch: authenticatedSpaceWriteError(.badRequest, code: "RepoMismatch")
     case .spaceNotFound: authenticatedSpaceWriteError(.notFound, code: "SpaceNotFound")

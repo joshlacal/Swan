@@ -847,6 +847,41 @@ final class PermissionedRecordReadHTTPTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testCreateRecordKeepsRevisionConflictsAndOtherFailuresDistinct() async throws {
+        let fixture = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        do {
+            let cases: [(SwanError, HTTPResponse.Status, String)] = [
+                (.conflict(expected: 3, actual: 4), .conflict, "ConcurrentWrite"),
+                (.malformed("wire revision must advance"), .badRequest, "InvalidRequest"),
+                (.unauthorized("write denied"), .unauthorized, "Unauthorized"),
+            ]
+            let create = #"{"space":"\#(fixture.space.rawValue)","repo":"\#(Self.alice)","collection":"\#(Self.collection)","rkey":"fresh","record":{"$type":"app.bsky.feed.post","text":"new"}}"#
+            for (index, (failure, status, code)) in cases.enumerated() {
+                let directory = FailingPermissionedWriteDirectory(
+                    barrier: PermissionedCanonicalWriteBarrier(), writeFailure: failure
+                )
+                let app = try makeServer(fixture, authenticatedDirectory: directory)
+                    .buildApplication(logger: Logger(label: "PermissionedRecordWriteHTTPTests.failure"))
+                try await app.test(.router) { client in
+                    try await client.execute(
+                        uri: Self.createPath, method: .post,
+                        headers: try self.writeHeaders(fixture, path: Self.createPath, jti: "failure-\(index)"),
+                        body: ByteBuffer(string: create)
+                    ) { response in
+                        XCTAssertEqual(response.status, status)
+                        XCTAssertEqual(try self.errorCode(response.body), code)
+                        self.assertNoStore(response)
+                    }
+                }
+            }
+            try await close(fixture)
+        } catch {
+            try? await close(fixture)
+            throw error
+        }
+    }
+
     func testAuthenticatedWriteEndpointsPersistCanonicalPrivateRecordsAndFailAtomically() async throws {
         let fixture = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -863,6 +898,34 @@ final class PermissionedRecordReadHTTPTests: XCTestCase, @unchecked Sendable {
                     let body = try self.jsonObject(response.body)
                     XCTAssertEqual(body["uri"] as? String, createdURI)
                     XCTAssertNotNil(body["cid"] as? String)
+                }
+                // A duplicate is actionable for clients retrying enrollment.
+                // Even a duplicate in the second position aborts the batch.
+                let duplicateBatch = #"""
+                {"space":"\#(fixture.space.rawValue)","repo":"\#(Self.alice)","writes":[
+                  {"$type":"com.atproto.space.applyWrites#create","collection":"\#(Self.collection)","rkey":"rolled-back","value":{"$type":"app.bsky.feed.post","text":"no"}},
+                  {"$type":"com.atproto.space.applyWrites#create","collection":"\#(Self.collection)","rkey":"\#(rkey)","value":{"$type":"app.bsky.feed.post","text":"replaced"}}
+                ]}
+                """#
+                for (index, (path, body)) in [(Self.createPath, create), (Self.applyPath, duplicateBatch)].enumerated() {
+                    try await client.execute(
+                        uri: path, method: .post,
+                        headers: try self.writeHeaders(fixture, path: path, jti: "duplicate-create-\(index)"),
+                        body: ByteBuffer(string: body)
+                    ) { response in
+                        XCTAssertEqual(response.status, .badRequest)
+                        XCTAssertEqual(try self.errorCode(response.body), "RecordAlreadyExists")
+                        self.assertNoStore(response)
+                    }
+                }
+                try await client.execute(
+                    uri: self.getURI(fixture, collection: Self.collection, rkey: "rolled-back"),
+                    method: .get, headers: try self.signedHeaders(
+                        fixture, subject: Self.alice, path: Self.getPath, jti: "duplicate-rollback-read"
+                    )
+                ) { response in
+                    XCTAssertEqual(response.status, .notFound)
+                    XCTAssertEqual(try self.errorCode(response.body), "RecordNotFound")
                 }
                 let getHeaders = try self.signedHeaders(fixture, subject: Self.alice, path: Self.getPath, jti: "created-read")
                 try await client.execute(uri: self.getURI(fixture, collection: Self.collection, rkey: rkey), method: .get, headers: getHeaders) { response in
@@ -1906,7 +1969,14 @@ private actor FailingPermissionedWriteDirectory:
 
     private let listedRecords: [SpaceRecord]
 
-    init(barrier: PermissionedCanonicalWriteBarrier, listedRecords: [SpaceRecord] = []) {
+    private let writeFailure: SwanError?
+
+    init(
+        barrier: PermissionedCanonicalWriteBarrier,
+        listedRecords: [SpaceRecord] = [],
+        writeFailure: SwanError? = nil
+    ) {
+        self.writeFailure = writeFailure
         self.listedRecords = listedRecords
         self.barrier = barrier
     }
@@ -1979,6 +2049,7 @@ private actor FailingPermissionedWriteDirectory:
         authorization: AuthorizationContext
     ) async throws -> [AuthorizedSpaceRepositoryWriteResult] {
         domainCallCount += 1
+        if let writeFailure { throw writeFailure }
         var byteCount = 0
         for write in writes {
             switch write {

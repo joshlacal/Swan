@@ -475,6 +475,8 @@ Swan returns a JSON object with `records` in descending order by collection and 
 - **Request Body**: JSON object `{ "space": "<space-ref>", "repo": "did:...", "collection": "nsid", "record": { ... } }`.
 - **Returns**: JSON object `{ "uri": "at:space/...", "cid": "...", "commit": { ... } }`.
 
+An existing record at the requested key returns HTTP 400 with the error `RecordAlreadyExists`. The original value is unchanged.
+
 #### `com.atproto.space.putRecord`
 - **Method**: `POST`
 - **Authentication**: Owner Account OAuth with the matching write grant.
@@ -492,6 +494,8 @@ Swan returns a JSON object with `records` in descending order by collection and 
 - **Authentication**: Owner Account OAuth with the matching write grant.
 - **Request Body**: JSON object `{ "space": "<space-ref>", "repo": "did:...", "writes": [ ... ] }`.
 - **Returns**: JSON object `{ "commit": { ... }, "results": [ ... ] }`.
+
+A create targeting an existing record returns HTTP 400 with the error `RecordAlreadyExists`. The entire batch is rejected. A revision conflict still returns HTTP 409 with `ConcurrentWrite`.
 
 ---
 
