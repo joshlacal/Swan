@@ -7345,31 +7345,28 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     parameters.append(.text(collection))
                 }
                 if let cursorCollection, let cursorRKey {
-                    if reverse {
-                        predicates.append(
-                            "(collection > ? OR (collection = ? AND rkey > ?))"
-                        )
+                    // Seek the composite primary key instead of scanning every
+                    // record before the cursor on each successive page. SQLite
+                    // needs the rkey predicate alone for a fixed collection.
+                    let comparison = reverse ? ">" : "<"
+                    if collection == cursorCollection {
+                        predicates.append("rkey \(comparison) ?")
                     } else {
-                        predicates.append(
-                            "(collection < ? OR (collection = ? AND rkey < ?))"
-                        )
+                        predicates.append("(collection, rkey) \(comparison) (?, ?)")
+                        parameters.append(.text(cursorCollection))
                     }
-                    parameters.append(.text(cursorCollection))
-                    parameters.append(.text(cursorCollection))
                     parameters.append(.text(cursorRKey))
                 }
                 let order = reverse ? "ASC" : "DESC"
-                parameters.append(.integer(limit))
-                let rows = try await readConnection.query(
-                    """
-                    SELECT collection, rkey, cid, revision,
-                           length(value) AS value_bytes
+                let pageQuery = """
                     FROM permissioned_space_records
                     WHERE \(predicates.joined(separator: " AND "))
                     ORDER BY collection \(order), rkey \(order)
                     LIMIT ?
-                    """,
-                    parameters
+                    """
+                let rows = try await readConnection.query(
+                    "SELECT collection, rkey, length(value) AS value_bytes \(pageQuery)",
+                    parameters + [.integer(limit)]
                 )
 
                 var selected: [(uri: SpaceRecordURI, valueBytes: Int)] = []
@@ -7409,18 +7406,27 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     aggregateBytes = next
                 }
 
-                var records: [PersistedSpaceRecord] = []
-                records.reserveCapacity(selected.count)
-                for item in selected {
-                    guard let record = try await loadRecord(item.uri, connection: readConnection),
-                          record.value.count == item.valueBytes else {
+                guard !selected.isEmpty else { return [] }
+                // Keep both queries in this read transaction. Only load values
+                // admitted by the byte budget, in one ordered read per page.
+                let values = try await readConnection.query(
+                    "SELECT collection, rkey, value, cid, revision \(pageQuery)",
+                    parameters + [.integer(selected.count)]
+                )
+                guard values.count == selected.count else {
+                    throw SQLiteRepositoryError.corruptDatabase(
+                        "permissioned record page changed during snapshot"
+                    )
+                }
+                return try zip(selected, values).map { item, row in
+                    let record = try decodeRecord(row, space: space, author: author)
+                    guard record.uri == item.uri, record.value.count == item.valueBytes else {
                         throw SQLiteRepositoryError.corruptDatabase(
                             "permissioned record page changed during snapshot"
                         )
                     }
-                    records.append(record)
+                    return record
                 }
-                return records
             }
         }
     }
