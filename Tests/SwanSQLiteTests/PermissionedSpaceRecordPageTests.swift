@@ -22,8 +22,8 @@ final class PermissionedSpaceRecordPageTests: XCTestCase {
                 try SpaceRecordURI(space: space, author: author, collection: $0.0, rkey: $0.1)
             }
             let values = paths.indices.map { Data([0xa1, 0x61, 0x61, UInt8($0)]) }
-            let writes = try zip(uris, values).map { uri, value in
-                SQLiteSpaceWrite.create(uri: uri, value: value, cid: try CID.fromDAGCBOR(value).string)
+            let writes = zip(uris, values).map { uri, value in
+                SQLiteSpaceWrite.create(uri: uri, value: value, cid: CID.fromDAGCBOR(value).string)
             }
             _ = try await database.apply(
                 space: space, author: author, expectedRevision: 0, requestID: UUID(),
@@ -51,7 +51,7 @@ final class PermissionedSpaceRecordPageTests: XCTestCase {
                 XCTAssertTrue(end.isEmpty)
                 XCTAssertEqual((first + second).map(\.uri), order.map { uris[$0] })
                 XCTAssertEqual((first + second).map(\.value), order.map { values[$0] })
-                XCTAssertEqual((first + second).map(\.cid), try order.map { try CID.fromDAGCBOR(values[$0]).string })
+                XCTAssertEqual((first + second).map(\.cid), order.map { CID.fromDAGCBOR(values[$0]).string })
 
                 let filter = uris[order[2]].collection
                 let filtered = try await page(collection: filter, after: uris[order[1]], reverse: reverse)

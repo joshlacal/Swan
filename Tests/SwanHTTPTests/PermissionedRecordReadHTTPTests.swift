@@ -364,7 +364,7 @@ final class PermissionedRecordReadHTTPTests: XCTestCase, @unchecked Sendable {
                 let value = try DAGCBOR.encodeValue(OrderedCBORMap(entries: [
                     (key: "text", value: String(repeating: "x", count: 850 * 1024))
                 ]))
-                let cid = try CID.fromDAGCBOR(value).string
+                let cid = CID.fromDAGCBOR(value).string
                 for index in 0..<5 {
                     let uri = try SpaceRecordURI(
                         space: fixture.space, author: Self.alice,
@@ -438,7 +438,7 @@ final class PermissionedRecordReadHTTPTests: XCTestCase, @unchecked Sendable {
             let value = recordCBOR("first")
             let record = SpaceRecord(
                 uri: fixture.recordURIs[0], value: value,
-                cid: try CID.fromDAGCBOR(value).string, revision: 1
+                cid: CID.fromDAGCBOR(value).string, revision: 1
             )
             // This directory only implements records(). Its default page
             // must still be checked before publishing a continuation.

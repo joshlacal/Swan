@@ -31,7 +31,7 @@ final class PermissionedSpaceSTARValueTests: XCTestCase {
                     (key: "data", value: String(repeating: "x", count: count - 9))
                 ]))
                 XCTAssertEqual(value.count, count)
-                writes.append(.create(uri: uri, value: value, cid: try CID.fromDAGCBOR(value).string))
+                writes.append(.create(uri: uri, value: value, cid: CID.fromDAGCBOR(value).string))
                 expected.append(try SpaceSTARCodec.framePrefix(
                     path: "\(uri.collection)/\(uri.rkey)", valueByteCount: value.count
                 ))

@@ -451,7 +451,7 @@ final class SwanPerformanceBenchmarksTests: XCTestCase {
             let value = try DAGCBOR.encodeValue(OrderedCBORMap(entries: [
                 (key: "data", value: String(repeating: "x", count: 4096))
             ]))
-            let cid = try CID.fromDAGCBOR(value).string
+            let cid = CID.fromDAGCBOR(value).string
             let writes = try (0..<150).map { index in
                 let uri = try SpaceRecordURI(
                     space: space, author: author, collection: collection,
