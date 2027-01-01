@@ -464,16 +464,18 @@ Credential-authenticated `getRecord`, `getLatestCommit`, `listRepoOps` and `getR
 - **Returns**: JSON object `{ "uri": "at:space/...", "cid": "...", "value": { ... } }`.
 
 #### `com.atproto.space.listRecords`
-- **Method**: `GET`
-- **Authentication**: Space Credential or owner Account OAuth, when that capability is enabled.
-- **Parameters**: Query parameters `space` (required), `repo` (required), `collection` (optional), `limit` (optional), `cursor` (optional), `reverse` (optional), and `excludeValues` (optional boolean).
-- **Returns**: JSON object `{ "records": [ ... ], "cursor": "..." }`.
+
+Send a `GET` request with a Space Credential or the repository owner's Account OAuth grant when that capability is enabled. Include `space` and `repo`. The optional query parameters are `collection`, `limit` (1 to 1,000, default 50), `cursor` and `excludeValues` (default `false`).
+
+Swan returns a JSON object with `records` in descending order by collection and record key. **Follow the returned `cursor` until Swan omits it**, even when a page contains fewer records than requested. A 4 MiB budget on the stored values can shorten a page, including when `excludeValues=true`. A full final page can lead to an empty page without a cursor.
 
 #### `com.atproto.space.createRecord`
 - **Method**: `POST`
 - **Authentication**: Owner Account OAuth with the matching write grant.
 - **Request Body**: JSON object `{ "space": "<space-ref>", "repo": "did:...", "collection": "nsid", "record": { ... } }`.
 - **Returns**: JSON object `{ "uri": "at:space/...", "cid": "...", "commit": { ... } }`.
+
+An existing record at the requested key returns HTTP 400 with the error `RecordAlreadyExists`. The original value is unchanged.
 
 #### `com.atproto.space.putRecord`
 - **Method**: `POST`
@@ -492,6 +494,8 @@ Credential-authenticated `getRecord`, `getLatestCommit`, `listRepoOps` and `getR
 - **Authentication**: Owner Account OAuth with the matching write grant.
 - **Request Body**: JSON object `{ "space": "<space-ref>", "repo": "did:...", "writes": [ ... ] }`.
 - **Returns**: JSON object `{ "commit": { ... }, "results": [ ... ] }`.
+
+A create targeting an existing record returns HTTP 400 with the error `RecordAlreadyExists`. The entire batch is rejected. A revision conflict still returns HTTP 409 with `ConcurrentWrite`.
 
 ---
 

@@ -1269,11 +1269,28 @@ public actor SQLitePreMigratedAccountDirectory:
         reverse: Bool,
         authorization: AuthorizationContext
     ) async throws -> [SpaceRecord] {
+        try await recordPage(
+            space: space, author: author, collection: collection,
+            limit: limit, cursor: cursor, reverse: reverse, authorization: authorization
+        ).records
+    }
+
+    public func recordPage(
+        space: SpaceURI,
+        author: String,
+        collection: String?,
+        limit: Int,
+        cursor: String?,
+        reverse: Bool,
+        authorization: AuthorizationContext
+    ) async throws -> AuthorizedSpaceRecordPage {
         let database = try await preopenedRepositoryDatabase(
             for: author,
             authorization: authorization
         )
-        guard let database else { return [] }
+        guard let database else {
+            return AuthorizedSpaceRecordPage(records: [], limit: limit)
+        }
 
         do {
             let repository = try DurableSpaceRepository(
@@ -1281,14 +1298,16 @@ public actor SQLitePreMigratedAccountDirectory:
                 space: space,
                 author: author
             )
-            let result = try await repository.listRecords(
+            let result = try await repository.listRecordPage(
                 collection: collection,
                 limit: limit,
                 cursor: cursor,
                 reverse: reverse,
                 authorization: authorization
             )
-            guard try await isActiveAccount(author) else { return [] }
+            guard try await isActiveAccount(author) else {
+                return AuthorizedSpaceRecordPage(records: [], limit: limit)
+            }
             guard !isClosed else {
                 throw SwanError.unavailable("authenticated space directory is unavailable")
             }

@@ -6420,7 +6420,11 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     let prefix = try SpaceSTARCodec.framePrefix(path: path, valueByteCount: record.valueByteCount)
                     try reserveRepositoryCARBodyBytes(prefix.count + record.valueByteCount, currentByteCount: &totalBytes)
                     try writeCARSpoolData(prefix, to: body)
-                    try await streamAndValidateRepositoryCARValue(for: record, expectedCID: cid, to: body)
+                    let singleChunk = record.valueByteCount <= SpaceCARBodySpool.maximumChunkBytes
+                        ? try requiredBlob(row, "value_chunk") : nil
+                    try await streamAndValidateRepositoryCARValue(
+                        for: record, expectedCID: cid, to: body, singleChunk: singleChunk
+                    )
                     setHash.add(element: "\(path)/\(cid.string)")
                     cursor = pathBytes
                     count += 1
@@ -6892,10 +6896,23 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
     private func streamAndValidateRepositoryCARValue(
         for record: RepositoryCARRecordMetadata,
         expectedCID: CID,
-        to destination: FileHandle?
+        to destination: FileHandle?,
+        singleChunk: Data? = nil
     ) async throws {
         var hasher = SHA256()
         var offset = 0
+        if let singleChunk {
+            try Task.checkCancellation()
+            guard singleChunk.count == record.valueByteCount,
+                  singleChunk.count <= SpaceCARBodySpool.maximumChunkBytes else {
+                throw SQLiteRepositoryError.corruptDatabase("permissioned CAR record is truncated")
+            }
+            hasher.update(data: singleChunk)
+            if let destination {
+                try writeCARSpoolData(singleChunk, to: destination)
+            }
+            offset = singleChunk.count
+        }
         while offset < record.valueByteCount {
             try Task.checkCancellation()
             let chunkByteCount = min(
@@ -7306,6 +7323,26 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
         maximumAggregateRecordBytes: Int,
         authorization: AuthorizationContext? = nil
     ) async throws -> [PersistedSpaceRecord] {
+        try await boundedRepositoryRecordPage(
+            space: space, author: author, collection: collection,
+            cursorCollection: cursorCollection, cursorRKey: cursorRKey,
+            reverse: reverse, limit: limit,
+            maximumAggregateRecordBytes: maximumAggregateRecordBytes,
+            authorization: authorization
+        ).records
+    }
+
+    func boundedRepositoryRecordPage(
+        space: SpaceURI,
+        author: String,
+        collection: String?,
+        cursorCollection: String?,
+        cursorRKey: String?,
+        reverse: Bool,
+        limit: Int,
+        maximumAggregateRecordBytes: Int,
+        authorization: AuthorizationContext? = nil
+    ) async throws -> (records: [PersistedSpaceRecord], byteLimitReached: Bool) {
         try requireAccount(author)
         guard (1 ... 1_000).contains(limit),
               maximumAggregateRecordBytes > 0,
@@ -7345,31 +7382,28 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     parameters.append(.text(collection))
                 }
                 if let cursorCollection, let cursorRKey {
-                    if reverse {
-                        predicates.append(
-                            "(collection > ? OR (collection = ? AND rkey > ?))"
-                        )
+                    // Seek the composite primary key instead of scanning every
+                    // record before the cursor on each successive page. SQLite
+                    // needs the rkey predicate alone for a fixed collection.
+                    let comparison = reverse ? ">" : "<"
+                    if collection == cursorCollection {
+                        predicates.append("rkey \(comparison) ?")
                     } else {
-                        predicates.append(
-                            "(collection < ? OR (collection = ? AND rkey < ?))"
-                        )
+                        predicates.append("(collection, rkey) \(comparison) (?, ?)")
+                        parameters.append(.text(cursorCollection))
                     }
-                    parameters.append(.text(cursorCollection))
-                    parameters.append(.text(cursorCollection))
                     parameters.append(.text(cursorRKey))
                 }
                 let order = reverse ? "ASC" : "DESC"
-                parameters.append(.integer(limit))
-                let rows = try await readConnection.query(
-                    """
-                    SELECT collection, rkey, cid, revision,
-                           length(value) AS value_bytes
+                let pageQuery = """
                     FROM permissioned_space_records
                     WHERE \(predicates.joined(separator: " AND "))
                     ORDER BY collection \(order), rkey \(order)
                     LIMIT ?
-                    """,
-                    parameters
+                    """
+                let rows = try await readConnection.query(
+                    "SELECT collection, rkey, length(value) AS value_bytes \(pageQuery)",
+                    parameters + [.integer(limit)]
                 )
 
                 var selected: [(uri: SpaceRecordURI, valueBytes: Int)] = []
@@ -7409,18 +7443,28 @@ public actor SQLiteAccountDatabase: StreamingBlobStore, PublicRepositoryGenesisS
                     aggregateBytes = next
                 }
 
-                var records: [PersistedSpaceRecord] = []
-                records.reserveCapacity(selected.count)
-                for item in selected {
-                    guard let record = try await loadRecord(item.uri, connection: readConnection),
-                          record.value.count == item.valueBytes else {
+                guard !selected.isEmpty else { return ([], false) }
+                // Keep both queries in this read transaction. Only load values
+                // admitted by the byte budget, in one ordered read per page.
+                let values = try await readConnection.query(
+                    "SELECT collection, rkey, value, cid, revision \(pageQuery)",
+                    parameters + [.integer(selected.count)]
+                )
+                guard values.count == selected.count else {
+                    throw SQLiteRepositoryError.corruptDatabase(
+                        "permissioned record page changed during snapshot"
+                    )
+                }
+                let records = try zip(selected, values).map { item, row in
+                    let record = try decodeRecord(row, space: space, author: author)
+                    guard record.uri == item.uri, record.value.count == item.valueBytes else {
                         throw SQLiteRepositoryError.corruptDatabase(
                             "permissioned record page changed during snapshot"
                         )
                     }
-                    records.append(record)
+                    return record
                 }
-                return records
+                return (records, selected.count < rows.count)
             }
         }
     }
@@ -14141,6 +14185,19 @@ public actor DurableSpaceRepository {
         reverse: Bool,
         authorization: AuthorizationContext
     ) async throws -> [SpaceRecord] {
+        try await listRecordPage(
+            collection: collection, limit: limit, cursor: cursor,
+            reverse: reverse, authorization: authorization
+        ).records
+    }
+
+    func listRecordPage(
+        collection: String?,
+        limit: Int,
+        cursor: String?,
+        reverse: Bool,
+        authorization: AuthorizationContext
+    ) async throws -> AuthorizedSpaceRecordPage {
         guard (1 ... 1_000).contains(limit) else {
             throw SwanError.malformed("permissioned record page limit is invalid")
         }
@@ -14161,7 +14218,7 @@ public actor DurableSpaceRepository {
         try requireRead(uri: authorizationURI, authorization: authorization)
 
         let cursorKey = try cursor.map(parseListCursor)
-        let records = try await database.repositoryRecordPage(
+        let page = try await database.boundedRepositoryRecordPage(
             space: space,
             author: author,
             collection: collection,
@@ -14173,7 +14230,11 @@ public actor DurableSpaceRepository {
                 .maximumAggregateRecordBlockBytes,
             authorization: authorization
         )
-        return records.map(record(from:))
+        return AuthorizedSpaceRecordPage(
+            records: page.records.map(record(from:)),
+            limit: limit,
+            byteLimitReached: page.byteLimitReached
+        )
     }
 
     /// Builds a new, reader-specific commit envelope and complete CAR for each

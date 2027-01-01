@@ -11,6 +11,7 @@ import SwanCore
 import SwanHTTP
 @testable import SwanSQLite
 import SwanStorage
+import SwanSpaces
 import XCTest
 
 public struct BenchmarkResult: Sendable {
@@ -437,6 +438,66 @@ final class SwanPerformanceBenchmarksTests: XCTestCase {
         }
         printResult(queryResult)
         expectThroughput(queryResult, atLeast: 500)
+    }
+
+    func testBenchmarkPermissionedSpaceRecordPage() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let author = "did:plc:alice"
+        let space = try SpaceURI(authority: author, spaceType: "blue.catbird.partridge.mailbox", skey: "self")
+        let collection = "blue.catbird.partridge.ownerBatch"
+        let database = try await SQLiteAccountDatabase(dataDirectory: root, did: author)
+        do {
+            let value = try DAGCBOR.encodeValue(OrderedCBORMap(entries: [
+                (key: "data", value: String(repeating: "x", count: 4096))
+            ]))
+            let cid = CID.fromDAGCBOR(value).string
+            let writes = try (0..<150).map { index in
+                let uri = try SpaceRecordURI(
+                    space: space, author: author, collection: collection,
+                    rkey: String(format: "record-%04d", index)
+                )
+                return SQLiteSpaceWrite.create(uri: uri, value: value, cid: cid)
+            }
+            _ = try await database.apply(
+                space: space, author: author, expectedRevision: 0, requestID: UUID(),
+                wireRevision: try TID(tidString: "2222222222222"), writes: writes
+            )
+
+            let result = try await measureAsyncBenchmark(
+                name: "Permissioned Space listRecords • 100 × 4 KiB, cursor",
+                warmup: 5, iterations: 100, bytesPerOp: 100 * value.count
+            ) {
+                let page = try await database.repositoryRecordPage(
+                    space: space, author: author, collection: collection,
+                    cursorCollection: collection, cursorRKey: "record-0100",
+                    reverse: false, limit: 100, maximumAggregateRecordBytes: 4 * 1024 * 1024
+                )
+                XCTAssertEqual(page.count, 100)
+                XCTAssertEqual(page.first?.uri.rkey, "record-0099")
+                XCTAssertEqual(page.last?.uri.rkey, "record-0000")
+            }
+            printResult(result)
+            let repository = try DurableSpaceRepository(database: database, space: space, author: author)
+            let authorization = AuthorizationContext.accountOAuthForTesting(
+                subject: author,
+                scopes: ["space:\(space.spaceType)?authority=\(author)&skey=self&action=read"]
+            )
+            let snapshot = try await measureAsyncBenchmark(
+                name: "Permissioned Space STAR snapshot • 150 × 4 KiB",
+                warmup: 2, iterations: 30, bytesPerOp: 150 * value.count
+            ) {
+                let prepared = try await repository.prepareSTARSnapshot(authorization: authorization)
+                let spool = try XCTUnwrap(prepared?.spool)
+                XCTAssertGreaterThan(spool.bodyByteCount, 150 * value.count)
+                spool.cleanup()
+            }
+            printResult(snapshot)
+            try await database.close()
+        } catch {
+            try? await database.close()
+            throw error
+        }
     }
 
     func testBenchmarkSQLiteRepositoryMutations() async throws {

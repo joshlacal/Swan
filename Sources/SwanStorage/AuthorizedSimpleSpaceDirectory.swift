@@ -735,6 +735,18 @@ public enum AuthorizedSpaceWriteNotificationError: Error, Sendable, Equatable {
     public static let maximumFutureSkew: TimeInterval = 5 * 60
 }
 
+/// A full page keeps the existing count-based cursor. A shorter page
+/// also needs a cursor if the next record would exceed the read budget.
+public struct AuthorizedSpaceRecordPage: Sendable, Equatable {
+    public let records: [SpaceRecord]
+    public let cursor: String?
+
+    public init(records: [SpaceRecord], limit: Int, byteLimitReached: Bool = false) {
+        self.records = records
+        self.cursor = byteLimitReached || records.count == limit ? records.last?.uri.rawValue : nil
+    }
+}
+
 /// Startup-preopened, authenticated projection of a permissioned repository.
 ///
 /// This is intentionally separate from ``AuthorizedSimpleSpaceDirectory``:
@@ -778,6 +790,18 @@ public protocol AuthorizedSpaceRepositoryDirectory: Sendable {
         reverse: Bool,
         authorization: AuthorizationContext
     ) async throws -> [SpaceRecord]
+
+    /// Implementations with a byte budget must indicate when it ends a
+    /// page before the count limit, so the next read can resume.
+    func recordPage(
+        space: SpaceURI,
+        author: String,
+        collection: String?,
+        limit: Int,
+        cursor: String?,
+        reverse: Bool,
+        authorization: AuthorizationContext
+    ) async throws -> AuthorizedSpaceRecordPage
 
     /// Returns the current durable commitment facts for one preopened
     /// permissioned repository.  The supplied authorization is evaluated at
@@ -859,6 +883,22 @@ public protocol AuthorizedSpaceRepositoryDirectory: Sendable {
 }
 
 public extension AuthorizedSpaceRepositoryDirectory {
+    func recordPage(
+        space: SpaceURI,
+        author: String,
+        collection: String?,
+        limit: Int,
+        cursor: String?,
+        reverse: Bool,
+        authorization: AuthorizationContext
+    ) async throws -> AuthorizedSpaceRecordPage {
+        let values = try await records(
+            space: space, author: author, collection: collection,
+            limit: limit, cursor: cursor, reverse: reverse, authorization: authorization
+        )
+        return AuthorizedSpaceRecordPage(records: values, limit: limit)
+    }
+
     /// `com.atproto.space.clearRecords`: deletes the caller's records in the
     /// space (the authority keeps its published policy and member records),
     /// clears the operation log and advances the repo. Requires a `delete`

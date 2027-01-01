@@ -464,9 +464,9 @@ private struct AuthenticatedListRecordsHandler: ComAtprotoSpaceListRecords.Serve
         }
 
         let limit = parameters.limit ?? 50
-        let records: [SpaceRecord]
+        let page: AuthorizedSpaceRecordPage
         do {
-            records = try await capability.directory.records(
+            page = try await capability.directory.recordPage(
                 space: space,
                 author: repo,
                 collection: collection,
@@ -488,7 +488,14 @@ private struct AuthenticatedListRecordsHandler: ComAtprotoSpaceListRecords.Serve
         }
 
         do {
-            let outputRecords = try records.map { record in
+            var previous = try parameters.cursor.map { try SpaceRecordURI($0) }
+            let outputRecords = try page.records.map { record in
+                if let prior = previous {
+                    guard (record.uri.collection, record.uri.rkey) < (prior.collection, prior.rkey) else {
+                        throw AuthenticatedSpaceRecordFailure.unavailable
+                    }
+                }
+                previous = record.uri
                 guard record.uri.space == space, record.uri.author == repo else {
                     throw AuthenticatedSpaceRecordFailure.unavailable
                 }
@@ -506,9 +513,8 @@ private struct AuthenticatedListRecordsHandler: ComAtprotoSpaceListRecords.Serve
                     value: value
                 )
             }
-            let cursor = records.count < limit ? nil : records.last?.uri.rawValue
             return ComAtprotoSpaceListRecords.Output(
-                cursor: cursor,
+                cursor: page.cursor,
                 records: outputRecords
             )
         } catch let failure as AuthenticatedSpaceRecordFailure {
@@ -856,6 +862,7 @@ private let authenticatedSpaceWriteMaximumOperations =
 
 enum AuthenticatedSpaceWriteFailure: Error {
     case invalidRequest
+    case recordAlreadyExists
     case invalidRepoFile
     case repoMismatch
     case spaceNotFound
@@ -1097,6 +1104,15 @@ private func applyWrite(
     } catch let error as SwanError {
         if case .conflict = error { throw AuthenticatedSpaceWriteFailure.conflict }
         if case .unauthorized = error { throw AuthenticatedSpaceWriteFailure.denied }
+        // The staged and transactional create checks use this same failure.
+        // Only createRecord and applyWrites declare RecordAlreadyExists.
+        if error == .malformed("cannot create an existing record"),
+           writes.contains(where: { write in
+               if case .create = write { return true }
+               return false
+           }) {
+            throw AuthenticatedSpaceWriteFailure.recordAlreadyExists
+        }
         if case .malformed = error { throw AuthenticatedSpaceWriteFailure.invalidRequest }
         throw AuthenticatedSpaceWriteFailure.unavailable
     } catch {
@@ -1292,6 +1308,7 @@ func authenticatedSpaceWriteResponse(
 ) -> Response {
     switch failure {
     case .invalidRequest: authenticatedSpaceWriteError(.badRequest, code: "InvalidRequest")
+    case .recordAlreadyExists: authenticatedSpaceWriteError(.badRequest, code: "RecordAlreadyExists")
     case .invalidRepoFile: authenticatedSpaceWriteError(.badRequest, code: "InvalidRepoFile")
     case .repoMismatch: authenticatedSpaceWriteError(.badRequest, code: "RepoMismatch")
     case .spaceNotFound: authenticatedSpaceWriteError(.notFound, code: "SpaceNotFound")
